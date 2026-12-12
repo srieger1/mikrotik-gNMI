@@ -4,11 +4,13 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"log"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -25,6 +27,7 @@ import (
 	"github.com/n4tash4/mikrotik-gNMI/internal/audit"
 	"github.com/n4tash4/mikrotik-gNMI/internal/gnmisrv"
 	"github.com/n4tash4/mikrotik-gNMI/internal/gnoisrv"
+	"github.com/n4tash4/mikrotik-gNMI/internal/metrics"
 	"github.com/n4tash4/mikrotik-gNMI/internal/routeros"
 	"github.com/n4tash4/mikrotik-gNMI/internal/tlsreload"
 )
@@ -68,7 +71,8 @@ func main() {
 		allow = append(allow, p.Masked())
 	}
 
-	fleet := &routeros.Fleet{Domain: must("TARGET_DOMAIN"), Port: env("TARGET_PORT", "443"), Allow: allow}
+	met := metrics.New()
+	fleet := &routeros.Fleet{Metrics: met, Domain: must("TARGET_DOMAIN"), Port: env("TARGET_PORT", "443"), Allow: allow}
 	if f := os.Getenv("ROUTEROS_CA_FILE"); f != "" {
 		pem, err := os.ReadFile(f)
 		if err != nil {
@@ -105,8 +109,8 @@ func main() {
 			GetCertificate: certs.GetCertificate,
 			MinVersion:     tls.VersionTLS12,
 		})),
-		grpc.ChainUnaryInterceptor(audit.Unary(audits)),
-		grpc.ChainStreamInterceptor(audit.Stream(audits)),
+		grpc.ChainUnaryInterceptor(audit.Unary(audits, met)),
+		grpc.ChainStreamInterceptor(audit.Stream(audits, met)),
 	)
 	pb.RegisterGNMIServer(gs, gnmi)
 	system.RegisterSystemServer(gs, &gnoisrv.Server{
@@ -124,10 +128,31 @@ func main() {
 	if err != nil {
 		log.Fatalf("listen: %v", err)
 	}
+	var ms *http.Server
+	if addr := os.Getenv("METRICS_LISTEN"); addr != "" {
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", met.Handler())
+		ms = &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		mlis, err := net.Listen("tcp", addr)
+		if err != nil {
+			log.Fatalf("METRICS_LISTEN: %v", err)
+		}
+		go func() {
+			if err := ms.Serve(mlis); err != http.ErrServerClosed {
+				log.Fatalf("metrics: %v", err)
+			}
+		}()
+		log.Printf("metrics on %s/metrics", mlis.Addr())
+	}
 	go func() {
 		c := make(chan os.Signal, 1)
 		signal.Notify(c, syscall.SIGINT, syscall.SIGTERM)
 		<-c
+		if ms != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			ms.Shutdown(ctx)
+		}
 		gs.GracefulStop()
 	}()
 	log.Printf("gnmi-agent listening on %s; targets *.%s allowed in %v", listen, fleet.Domain, allow)

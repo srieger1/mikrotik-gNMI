@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/n4tash4/mikrotik-gNMI/internal/metrics"
 	"github.com/n4tash4/mikrotik-gNMI/internal/routeros"
 )
 
@@ -54,7 +55,7 @@ func path(names ...string) *pb.Path {
 func call(t *testing.T, ctx context.Context, method string, req any, err error) string {
 	t.Helper()
 	l, b := logger()
-	_, got := Unary(l)(ctx, req, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) { return nil, err })
+	_, got := Unary(l, metrics.New())(ctx, req, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) { return nil, err })
 	if !errors.Is(got, err) {
 		t.Fatalf("interceptor changed the error: %v", got)
 	}
@@ -134,7 +135,7 @@ func TestSubscribeLogsStartAndEnd(t *testing.T) {
 		Subscription: []*pb.Subscription{{Path: path("interfaces"), Mode: pb.SubscriptionMode_ON_CHANGE}},
 	}}}
 	ss := &fakeStream{ctx: ctxAs("alice"), msgs: []any{list}}
-	err := Stream(l)(nil, ss, &grpc.StreamServerInfo{FullMethod: "/gnmi.gNMI/Subscribe"}, func(_ any, s grpc.ServerStream) error {
+	err := Stream(l, metrics.New())(nil, ss, &grpc.StreamServerInfo{FullMethod: "/gnmi.gNMI/Subscribe"}, func(_ any, s grpc.ServerStream) error {
 		if err := s.RecvMsg(list); err != nil {
 			return err
 		}
@@ -177,7 +178,7 @@ func device(t *testing.T) *routeros.Client {
 func TestUnaryLogsRESTCalls(t *testing.T) {
 	c := device(t)
 	l, b := logger()
-	Unary(l)(ctxAs("alice"), &pb.GetRequest{}, &grpc.UnaryServerInfo{FullMethod: "/gnmi.gNMI/Get"}, func(ctx context.Context, _ any) (any, error) {
+	Unary(l, metrics.New())(ctxAs("alice"), &pb.GetRequest{}, &grpc.UnaryServerInfo{FullMethod: "/gnmi.gNMI/Get"}, func(ctx context.Context, _ any) (any, error) {
 		c.Rows(ctx, "interface")
 		c.Rows(ctx, "system/resource")
 		return nil, nil
@@ -189,9 +190,56 @@ func TestStreamLogsRESTCalls(t *testing.T) {
 	c := device(t)
 	l, b := logger()
 	ss := &fakeStream{ctx: ctxAs("alice")}
-	Stream(l)(nil, ss, &grpc.StreamServerInfo{FullMethod: "/gnmi.gNMI/Subscribe"}, func(_ any, s grpc.ServerStream) error {
+	Stream(l, metrics.New())(nil, ss, &grpc.StreamServerInfo{FullMethod: "/gnmi.gNMI/Subscribe"}, func(_ any, s grpc.ServerStream) error {
 		c.Rows(s.Context(), "interface")
 		return nil
 	})
 	want(t, b.String(), "rest_calls=1", "rest_ms=")
+}
+
+func scrape(m *metrics.Metrics) string {
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	return rec.Body.String()
+}
+
+func TestUnaryCountsRPCByCode(t *testing.T) {
+	l, _ := logger()
+	m := metrics.New()
+	info := &grpc.UnaryServerInfo{FullMethod: "/gnmi.gNMI/Get"}
+	req := &pb.GetRequest{Prefix: &pb.Path{Target: "switch1"}}
+	Unary(l, m)(ctxAs("alice"), req, info, func(context.Context, any) (any, error) { return nil, nil })
+	Unary(l, m)(ctxAs("alice"), req, info, func(context.Context, any) (any, error) {
+		return nil, status.Error(codes.NotFound, "x")
+	})
+	out := scrape(m)
+	for _, line := range []string{
+		`mikrotik_gnmi_rpc_requests_total{code="OK",rpc="/gnmi.gNMI/Get",target="switch1"} 1`,
+		`mikrotik_gnmi_rpc_requests_total{code="NotFound",rpc="/gnmi.gNMI/Get",target="switch1"} 1`,
+	} {
+		if !strings.Contains(out, line+"\n") {
+			t.Errorf("missing %q", line)
+		}
+	}
+}
+
+func TestSubscriptionGaugeUpAndDown(t *testing.T) {
+	l, _ := logger()
+	m := metrics.New()
+	list := &pb.SubscribeRequest{Request: &pb.SubscribeRequest_Subscribe{Subscribe: &pb.SubscriptionList{
+		Prefix: &pb.Path{Target: "switch1"}, Mode: pb.SubscriptionList_STREAM,
+		Subscription: []*pb.Subscription{{Path: path("interfaces")}},
+	}}}
+	ss := &fakeStream{ctx: ctxAs("alice"), msgs: []any{list}}
+	const up = `mikrotik_gnmi_subscriptions_active{mode="STREAM",target="switch1"} `
+	Stream(l, m)(nil, ss, &grpc.StreamServerInfo{FullMethod: "/gnmi.gNMI/Subscribe"}, func(_ any, s grpc.ServerStream) error {
+		s.RecvMsg(list)
+		if !strings.Contains(scrape(m), up+"1\n") {
+			t.Error("gauge is not 1 while the stream is open")
+		}
+		return nil
+	})
+	if !strings.Contains(scrape(m), up+"0\n") {
+		t.Error("gauge is not 0 after the stream ends")
+	}
 }

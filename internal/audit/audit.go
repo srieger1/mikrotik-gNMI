@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
+	"github.com/n4tash4/mikrotik-gNMI/internal/metrics"
 	"github.com/n4tash4/mikrotik-gNMI/internal/model"
 	"github.com/n4tash4/mikrotik-gNMI/internal/routeros"
 )
@@ -51,8 +52,10 @@ func (r *request) attrs() []any {
 	}
 }
 
-func (r *request) done(l *slog.Logger, err error) {
-	l.Info("request", append(r.attrs(), "code", status.Code(err).String(), "duration", time.Since(r.start).Round(time.Millisecond),
+func (r *request) done(l *slog.Logger, m *metrics.Metrics, err error) {
+	code := status.Code(err).String()
+	m.RPC(r.target, r.rpc, code)
+	l.Info("request", append(r.attrs(), "code", code, "duration", time.Since(r.start).Round(time.Millisecond),
 		"rest_calls", r.rest.Calls(), "rest_ms", r.rest.Elapsed().Milliseconds())...)
 }
 
@@ -101,12 +104,12 @@ func (r *request) describe(req any) {
 }
 
 // Unary logs each unary call when it finishes.
-func Unary(l *slog.Logger) grpc.UnaryServerInterceptor {
+func Unary(l *slog.Logger, m *metrics.Metrics) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
 		r, ctx := newRequest(ctx, info.FullMethod)
 		r.describe(req)
 		resp, err := h(ctx, req)
-		r.done(l, err)
+		r.done(l, m, err)
 		return resp, err
 	}
 }
@@ -114,10 +117,14 @@ func Unary(l *slog.Logger) grpc.UnaryServerInterceptor {
 type stream struct {
 	grpc.ServerStream
 	l     *slog.Logger
+	m     *metrics.Metrics
 	r     *request
 	ctx   context.Context
 	first bool
+	sub   *subscription
 }
+
+type subscription struct{ target, mode string }
 
 func (s *stream) Context() context.Context { return s.ctx }
 
@@ -128,18 +135,25 @@ func (s *stream) RecvMsg(m any) error {
 	if err == nil && !s.first {
 		s.first = true
 		s.r.describe(m)
+		if req, ok := m.(*pb.SubscribeRequest); ok && req.GetSubscribe() != nil {
+			s.sub = &subscription{s.r.target, req.GetSubscribe().GetMode().String()}
+			s.m.Subscription(s.sub.target, s.sub.mode, 1)
+		}
 		s.l.Info("start", s.r.attrs()...)
 	}
 	return err
 }
 
 // Stream logs each streaming call when it starts and when it finishes.
-func Stream(l *slog.Logger) grpc.StreamServerInterceptor {
+func Stream(l *slog.Logger, m *metrics.Metrics) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, h grpc.StreamHandler) error {
 		r, ctx := newRequest(ss.Context(), info.FullMethod)
-		w := &stream{ServerStream: ss, l: l, r: r, ctx: ctx}
+		w := &stream{ServerStream: ss, l: l, m: m, r: r, ctx: ctx}
 		err := h(srv, w)
-		w.r.done(l, err)
+		if w.sub != nil {
+			m.Subscription(w.sub.target, w.sub.mode, -1)
+		}
+		w.r.done(l, m, err)
 		return err
 	}
 }

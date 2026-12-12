@@ -245,6 +245,7 @@ All settings are environment variables.
 | `GNMI_LISTEN` | no | Listen address. Default `:9339`. |
 | `GNMI_ONCHANGE_INTERVAL` | no | How often an ON_CHANGE subscription samples the device, as a Go duration such as `30s`. Default `10s`. A value below `5s` stops the agent at start. |
 | `GNMI_MONITOR_TTL` | no | How long the answer of a RouterOS `monitor` command (bridge root data under `/stp/rstp/state`, and the negotiated speed, transceiver, PoE and LACP leaves) is reused for the same device and caller. Default `30s`. `0` turns the cache off. |
+| `METRICS_LISTEN` | no | Address for the Prometheus endpoint, for example `:9340`. Default empty: no listener. See [Agent metrics](#agent-metrics). |
 | `TLS_CERT`, `TLS_KEY` | no | PEM files for the gNMI server, or patterns with `*` such as `/le/fullchain*.pem`. Defaults `/certs/tls.crt` and `/certs/tls.key`. |
 | `TLS_RELOAD_SECONDS` | no | How often to look for a newer certificate. Default `60`. |
 
@@ -257,7 +258,7 @@ time=... level=INFO msg=request user=alice peer=203.0.113.5:51234 target=switch1
 
 - `user` is the `username` metadata, empty when absent. `target` is `Prefix.Target` for gNMI and the `target` metadata for gNOI. `rpc` is the full method name. `code` is the gRPC status code name.
 - `ops` lists the operations with their paths: `get:<path>`, `delete:<path>`, `replace:<path>`, `update:<path>`, and `subscribe:<mode>:<path>` (for STREAM, `<mode>` is `STREAM/<subscription mode>`). gNOI calls log no `ops`.
-- `rest_calls` is the number of REST requests the call sent to the device and `rest_ms` is the summed time of those requests in milliseconds. Requests run in parallel, so `rest_ms` can exceed `duration`. A cached `monitor` answer sends no request.
+- `rest_calls` is the number of REST requests the call sent to the device and `rest_ms` is the summed time of those requests in milliseconds. Requests run in parallel, so `rest_ms` can exceed `duration`. `rest_ms` is the time of the HTTP exchange and excludes the wait for a slot in the device's queue. A cached `monitor` answer sends no request.
 - A Subscribe also logs a `msg=start` line when its first message arrives, because a stream can last for days. The `msg=request` line follows when it ends, and its `rest_calls` and `rest_ms` total the whole stream.
 - The log never contains the password, an `Update` value or a gNOI argument. Paths and other client-supplied text are quoted by slog, so a client cannot add lines.
 - Failed attempts are logged too, including calls with missing credentials. A call that is refused by the allow list or rejected by the device shows its `code`.
@@ -334,6 +335,28 @@ A request's deadline covers its wait in the queue and the call. A call whose dea
 - Anything below 5 s is refused by the agent.
 
 The device CPU was read with `/system resource get cpu-load` over SSH while the streams ran. These are single instantaneous readings that include the SSH login, so treat them as rough. At the sample intervals, all 16 readings on the four devices were 0 to 16 %. At 10 s with every theme, the readings were 1 to 46 % on three devices and 2 to 73 % on the access point, with the highest right after the streams started.
+## Agent metrics
+
+With `METRICS_LISTEN` set, the agent serves Prometheus metrics at `/metrics` on that address. The default is off and no listener starts. The endpoint is plain HTTP without authentication and serves nothing else, so firewall it to the monitoring host.
+
+| Metric | Type | Labels |
+|---|---|---|
+| `mikrotik_gnmi_rest_requests_total` | counter | `target`, `resource`, `method` |
+| `mikrotik_gnmi_rest_errors_total` | counter | `target`, `error_class` |
+| `mikrotik_gnmi_rest_request_duration_seconds` | histogram, buckets 0.01 0.025 0.05 0.1 0.25 0.5 1 2.5 5 10 | `target` |
+| `mikrotik_gnmi_rest_in_flight` | gauge | `target` |
+| `mikrotik_gnmi_rpc_requests_total` | counter | `target`, `rpc`, `code` |
+| `mikrotik_gnmi_subscriptions_active` | gauge | `target`, `mode` |
+
+The agent also exports the standard `go_` and `process_` metrics.
+
+- `rest_requests_total` counts every REST request sent to a device, which is the load the device sees. A call that leaves the queue before it gets a slot sends nothing and is not counted. Its gRPC code shows in `rpc_requests_total`.
+- `rest_errors_total` counts failed requests. `error_class` is `3xx`, `4xx`, `5xx` (the HTTP status class), `timeout`, `canceled`, `connection` or `decode` (the answer was not valid JSON).
+- `rest_request_duration_seconds` measures the HTTP exchange and excludes the wait for a slot. `rest_in_flight` counts the requests that hold a slot, so it never exceeds 2 per target.
+- `rpc` is the full gRPC method name and `code` the gRPC status code name. `mode` is the Subscribe list mode: `ONCE`, `POLL` or `STREAM`.
+- `resource` is the REST path without its query and without record ids (`*1F` segments), so it names a table, not a record.
+- `target` is the device name from the request. The first 256 distinct names keep their name and later ones are `other`. A request without a target is `none`. User names, passwords and device addresses are never labels.
+
 ## TLS for the agent
 
 The agent needs one certificate and private key to serve gNMI. Devices need none for the agent, because it only verifies their public certificates. The key must be an unencrypted PEM file. There is no plaintext mode, because gNMI sends the password in request metadata.
@@ -364,6 +387,7 @@ RouterOS exports a private key only when you give a passphrase, and then encrypt
 | `internal/gnmisrv` | gNMI service, Subscribe, credential pass-through, error mapping. |
 | `internal/model` | The OpenConfig to RouterOS mapping, path matching, value conversion and Set planning. |
 | `internal/gnoisrv` | gNOI System: Ping, Traceroute, Time and Reboot. |
+| `internal/metrics` | The Prometheus registry and the agent's metrics. |
 | `internal/routeros` | Target resolution, allow list, and the REST client. |
 | `internal/tlsreload` | Serves the newest certificate pair and reloads it without a restart. |
 | `examples/gnmic` | Sample gnmic configuration that exports the leaves to Prometheus. |

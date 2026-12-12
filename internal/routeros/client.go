@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/n4tash4/mikrotik-gNMI/internal/metrics"
 )
 
 var (
@@ -48,6 +50,8 @@ type Fleet struct {
 	Roots  *x509.CertPool // extra trust anchors; nil means the system pool
 	Lookup func(ctx context.Context, host string) ([]netip.Addr, error)
 
+	Metrics *metrics.Metrics // nil gets a private one
+
 	hc *http.Client
 
 	gateMu sync.Mutex
@@ -57,6 +61,9 @@ type Fleet struct {
 func (f *Fleet) init() {
 	if f.hc != nil {
 		return
+	}
+	if f.Metrics == nil {
+		f.Metrics = metrics.New()
 	}
 	if f.Port == "" {
 		f.Port = "443"
@@ -120,14 +127,15 @@ func (f *Fleet) Client(target, user, pass string) (*Client, error) {
 	return &Client{
 		base: "https://" + net.JoinHostPort(host, f.Port) + "/rest",
 		user: user, pass: pass, http: f.hc,
-		host: host, port: f.Port, fleet: f, lookup: f.Lookup, allow: f.allowed,
+		target: target, host: host, port: f.Port, fleet: f, lookup: f.Lookup, allow: f.allowed,
 	}, nil
 }
 
 type Client struct {
 	base, user, pass string
 	http             *http.Client
-	host, port       string
+	target, host     string
+	port             string
 	lookup           func(ctx context.Context, host string) ([]netip.Addr, error)
 	allow            func(netip.Addr) bool
 	fleet            *Fleet
@@ -278,6 +286,7 @@ func IsMissing(err error) bool {
 const DefaultTimeout = 10 * time.Second
 
 // Counter totals the REST calls made with contexts derived from WithCounter.
+// It is the per-request tally the audit log prints; record feeds it.
 type Counter struct {
 	calls, nanos atomic.Int64
 }
@@ -289,9 +298,59 @@ func WithCounter(ctx context.Context) (context.Context, *Counter) {
 	return context.WithValue(ctx, counterKey{}, c), c
 }
 
-func (c *Counter) Calls() int64 { return c.calls.Load() }
-
+func (c *Counter) Calls() int64           { return c.calls.Load() }
 func (c *Counter) Elapsed() time.Duration { return time.Duration(c.nanos.Load()) }
+
+var hexID = regexp.MustCompile(`^\*[0-9A-Fa-f]+$`)
+
+// metricResource is the REST path without its query and without record ids,
+// so the label does not grow with the data on the device.
+func metricResource(resource string) string {
+	resource, _, _ = strings.Cut(resource, "?")
+	parts := strings.Split(strings.Trim(resource, "/"), "/")
+	kept := parts[:0]
+	for _, p := range parts {
+		if !hexID.MatchString(p) {
+			kept = append(kept, p)
+		}
+	}
+	return strings.Join(kept, "/")
+}
+
+func errorClass(err error) string {
+	var he *HTTPError
+	var ne net.Error
+	switch {
+	case err == nil:
+		return ""
+	case errors.As(err, &he):
+		return fmt.Sprintf("%dxx", he.Status/100)
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &ne) && ne.Timeout():
+		return "timeout"
+	case isDecode(err):
+		return "decode"
+	}
+	return "connection"
+}
+
+func isDecode(err error) bool {
+	var se *json.SyntaxError
+	var te *json.UnmarshalTypeError
+	return errors.As(err, &se) || errors.As(err, &te) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// record is the only place a REST call is counted. It feeds Prometheus and,
+// when ctx carries a Counter, the per-request tally.
+func (c *Client) record(ctx context.Context, method, resource string, start time.Time, err error) {
+	d := time.Since(start)
+	c.fleet.Metrics.ObserveREST(c.target, metricResource(resource), method, errorClass(err), d)
+	if n, ok := ctx.Value(counterKey{}).(*Counter); ok {
+		n.calls.Add(1)
+		n.nanos.Add(int64(d))
+	}
+}
 
 func (c *Client) do(ctx context.Context, method, resource string, body, out any) error {
 	var rd io.Reader
@@ -312,21 +371,23 @@ func (c *Client) do(ctx context.Context, method, resource string, body, out any)
 		return err
 	}
 	defer release()
-	if n, ok := ctx.Value(counterKey{}).(*Counter); ok {
-		start := time.Now()
-		defer func() {
-			n.calls.Add(1)
-			n.nanos.Add(int64(time.Since(start)))
-		}()
-	}
+	c.fleet.Metrics.InFlight(c.target, 1)
+	defer c.fleet.Metrics.InFlight(c.target, -1)
+	start := time.Now()
 	if !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
 		defer cancel()
 		req = req.WithContext(ctx)
 	}
+	err = c.exchange(req, body != nil, resource, out)
+	c.record(ctx, method, resource, start, err)
+	return err
+}
+
+func (c *Client) exchange(req *http.Request, hasBody bool, resource string, out any) error {
 	req.SetBasicAuth(c.user, c.pass)
-	if body != nil {
+	if hasBody {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.http.Do(req)
@@ -336,7 +397,7 @@ func (c *Client) do(ctx context.Context, method, resource string, body, out any)
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode/100 != 2 {
-		return &HTTPError{method, resource, resp.StatusCode, strings.TrimSpace(string(data))}
+		return &HTTPError{req.Method, resource, resp.StatusCode, strings.TrimSpace(string(data))}
 	}
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {
 		return json.Unmarshal(data, out)
