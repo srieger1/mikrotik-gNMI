@@ -2,3 +2,4 @@
 rsc/*.local.rsc
 /gnmi-agent
 *.swp
+.agents/
