@@ -25,6 +25,11 @@ Read-only unless the last column says otherwise.
 | `/interfaces/interface` (name, type, description, enabled, mtu, admin-status, oper-status, counters, last-change, interface-transitions) | `interface`, `interface/ethernet`, `system/clock` | `description`, `enabled`, `mtu` |
 | `.../ethernet` (mac-address, auto-negotiate, port-speed, duplex-mode, error counters, aggregate-id) | `interface/ethernet`, `interface/bonding` | |
 | `.../aggregation` (lag-type, min-links, member) | `interface/bonding` | |
+| `.../ethernet/state` (negotiated-port-speed, negotiated-duplex-mode; absent while the link is down) | `interface/ethernet`, `interface/ethernet/monitor` | |
+| `/components/component[name=<port>]` for SFP ports (`type` TRANSCEIVER, part-no, `transceiver/state`: present, vendor, vendor-rev, fault-condition; with a DDM-capable module also temperature, supply-voltage, laser-bias-current, output-power, input-power) | `interface/ethernet`, `interface/ethernet/monitor` | |
+| `.../ethernet/poe/state` (enabled, power-used) | `interface/ethernet/poe`, `interface/ethernet/poe/monitor` | |
+| `/lacp/interfaces/interface[name]/members/member[interface]/state` (interface, synchronization, aggregatable, collecting, distributing, system-id) for 802.3ad bonds | `interface/bonding`, `interface/bonding/monitor` | |
+| `/access-points/access-point[hostname]/ssids/ssid[name]/clients/client[mac]` (mac, rssi, rx-phy-rate, tx-phy-rate, connection-time, ipv4-address) | `interface/wifi/registration-table`, `system/identity` | |
 | `.../routed-vlan` (vlan, and `parent-interface`, which is not in OpenConfig) | `interface/vlan` | create and delete of VLAN interfaces |
 | `.../subinterfaces/subinterface[index=0]/ipv4`, `ipv6` (addresses, neighbors) | `ip/address`, `ipv6/address`, `ip/arp`, `ipv6/neighbor` | address `config/ip` and `config/prefix-length`, create and delete |
 | `/lldp/interfaces/interface[name]/neighbors/neighbor[id]` | `ip/neighbor` | |
@@ -35,6 +40,7 @@ Read-only unless the last column says otherwise.
 | `.../protocols/protocol[identifier=STATIC][name=STATIC]/static-routes` | `ip/route`, `ipv6/route` | next hops create and delete, `static/config/description` |
 | `.../protocols/protocol[identifier=BGP][name=BGP]/bgp` (global as and router-id, neighbour state) | `routing/bgp/connection`, `routing/bgp/session` | |
 | `/certificates/certificate[name]/state` (custom tree: name, common-name, subject-alt-names, issuer, not-before, not-after, days-remaining, expired, fingerprint, trusted, private-key, key-type, key-size, ca) | `certificate`, `system/clock` | |
+| `/mikrotik-monitoring` (custom tree, state only): `bgp-sessions/session[address]` (messages-sent, messages-received, bytes-sent, bytes-received, uptime), `containers/container[name]` (running, memory-current, cpu-usage, restart-count), `dhcp-servers/server[name]` (leases-total, leases-bound), `conntrack` (entries, max-entries), `poe/port[name]` (status, voltage, current) | `routing/bgp/session`, `container`, `ip/dhcp-server`, `ip/dhcp-server/lease`, `ip/firewall/connection/tracking`, `interface/ethernet/poe/monitor` | |
 | `.../afts` (ipv4-unicast, ipv6-unicast, next-hop-groups, next-hops) | `ip/route`, `ipv6/route` | |
 
 A resource the device does not have, such as a package that is not installed, reads as empty. A root Get still answers.
@@ -169,6 +175,18 @@ A session's address family is what both ends announce (`local.afi` and `remote.a
 - `ca` is true when RouterOS sets `authority`, or when the key usage has `key-cert-sign`. RouterOS leaves `authority` false on imported intermediate certificates.
 - `key-size` is a string, because RouterOS gives a curve name such as `secp384r1` for EC keys. `subject-alt-names` keeps RouterOS's `DNS:` and `IP:` prefixes.
 
+### Monitoring leaves
+`/mikrotik-monitoring` is a custom tree like `/certificates`, with state leaves only. `Capabilities` lists it as `mikrotik-monitoring`, organization `mikrotik-gNMI`. OpenConfig has no leaf for these values.
+- Negotiated speed, transceiver, PoE, LACP and Wi-Fi client leaves come from the `monitor` commands and the registration table, which RouterOS only answers per record. One request costs one extra REST call for each of these resources, and the monitor answers are cached for `GNMI_MONITOR_TTL`.
+- Transceiver components are named after the port and exist only on ports with an SFP cage. The DDM leaves (temperature, supply-voltage, laser-bias-current, output-power, input-power) appear only when the module reports diagnostics. They are mapped from the RouterOS field names `sfp-temperature`, `sfp-supply-voltage`, `sfp-tx-bias-current`, `sfp-tx-power` and `sfp-rx-power` and are not verified on hardware: the modules tested are passive copper cables. Serial numbers and the module EEPROM are never read.
+- `bgp-sessions` has one entry per BGP session address. `uptime` is nanoseconds and is left out for a session that is not established.
+- `containers` reads four fields of each container. Environment variables, mounts, commands and keys are never read or returned.
+- `dhcp-servers` counts the leases of each server. Pool usage is not exposed.
+- `conntrack` is the connection tracking table size and limit.
+- `poe/port` has the PoE status, voltage in volts and current in amperes. The voltage and current are absent while the port has no load. REST gives the current in milliamperes and the agent converts it.
+- Wi-Fi client `hostname` is the identity of the device that was asked. On a CAPsMAN manager, the table covers every managed access point, so the client is listed under the manager. Per-client byte counters are not exposed, because the direction order of RouterOS's `bytes` field is not documented. `rx-phy-rate` and `tx-phy-rate` are whole Mbps, rounded down. `rssi` is an `int8`, but JSON_IETF sends it as a string, like every `int64` leaf.
+- LACP `synchronization` is `IN_SYNC` for a member in the bond's active ports and `OUT_SYNC` otherwise. `aggregatable`, `collecting` and `distributing` follow it. The partner id and key are not exposed.
+
 ### Bridge VLANs
 Read-only. Each RouterOS bridge is a network instance of type `L2VSI`, named after the bridge. A bridge named `default`, or named like a VRF, is left out so the VRF or the default instance keeps the name.
 - A bridge with `vlan-filtering=no` is listed with its ports under `interfaces/interface`, but has no `vlans` list and its ports have no `switched-vlan` leaves, because RouterOS ignores VLAN tags there. The default instance has no VLAN table.
@@ -226,7 +244,7 @@ All settings are environment variables.
 | `ROUTEROS_CA_FILE` | no | PEM file with extra CA certificates for device certificates, for example a staging CA. The system roots stay trusted. |
 | `GNMI_LISTEN` | no | Listen address. Default `:9339`. |
 | `GNMI_ONCHANGE_INTERVAL` | no | How often an ON_CHANGE subscription samples the device, as a Go duration such as `30s`. Default `10s`. A value below `5s` stops the agent at start. |
-| `GNMI_MONITOR_TTL` | no | How long the answer of a RouterOS `monitor` command (bridge root data under `/stp/rstp/state`) is reused for the same device and caller. Default `30s`. `0` turns the cache off. |
+| `GNMI_MONITOR_TTL` | no | How long the answer of a RouterOS `monitor` command (bridge root data under `/stp/rstp/state`, and the negotiated speed, transceiver, PoE and LACP leaves) is reused for the same device and caller. Default `30s`. `0` turns the cache off. |
 | `TLS_CERT`, `TLS_KEY` | no | PEM files for the gNMI server, or patterns with `*` such as `/le/fullchain*.pem`. Defaults `/certs/tls.crt` and `/certs/tls.key`. |
 | `TLS_RELOAD_SECONDS` | no | How often to look for a newer certificate. Default `60`. |
 

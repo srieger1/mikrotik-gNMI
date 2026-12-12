@@ -246,7 +246,8 @@ var tBGP = &Table{Needs: []string{"routing/bgp/connection", "routing/bgp/session
 			}
 		}
 		r := Row{"addr": addr, "peer-as": s["remote.as"], "local-as": s["local.as"], "local-addr": s["local.address"],
-			"router-id": s["local.id"], "prefixes": s["prefix-count"], "afi-safi": afiSafi(s), "uptime": s["uptime"], "ni": "default", "enabled": "true"}
+			"router-id": s["local.id"], "prefixes": s["prefix-count"], "afi-safi": afiSafi(s), "uptime": s["uptime"], "ni": "default", "enabled": "true",
+			"messages-sent": s["local.messages"], "messages-received": s["remote.messages"], "bytes-sent": s["local.bytes"], "bytes-received": s["remote.bytes"]}
 		if e, _ := rosBool(s, "established"); e {
 			r["state"] = "ESTABLISHED"
 		} else {

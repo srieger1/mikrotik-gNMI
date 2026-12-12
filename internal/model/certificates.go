@@ -11,7 +11,7 @@ const CertificateModule = "mikrotik-certificate-inventory"
 
 // Organization names who defines a module in Capabilities.
 func Organization(module string) string {
-	if module == CertificateModule {
+	if module == CertificateModule || module == MonitoringModule {
 		return "mikrotik-gNMI"
 	}
 	return "OpenConfig working group"

@@ -158,6 +158,11 @@ func New() *Model {
 	m.addCertificates()
 	m.addVLANs()
 	m.addSTP()
+	m.addEthMonitor()
+	m.addPoE()
+	m.addLACP()
+	m.addWifi()
+	m.addMonitoring()
 	return m
 }
 
@@ -167,7 +172,8 @@ func Modules() []string {
 		"openconfig-system", "openconfig-platform", "openconfig-platform-fan", "openconfig-platform-psu",
 		"openconfig-interfaces", "openconfig-if-ethernet", "openconfig-if-ip", "openconfig-if-aggregate",
 		"openconfig-vlan", "openconfig-lldp", "openconfig-network-instance", "openconfig-bgp",
-		"openconfig-aft", "openconfig-local-routing", "openconfig-spanning-tree", CertificateModule,
+		"openconfig-aft", "openconfig-local-routing", "openconfig-spanning-tree", "openconfig-platform-transceiver", "openconfig-if-poe", "openconfig-lacp",
+		"openconfig-access-points", CertificateModule, MonitoringModule,
 	}
 }
 
