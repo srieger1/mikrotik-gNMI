@@ -3,8 +3,13 @@ package audit
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"errors"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -13,6 +18,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	"github.com/n4tash4/mikrotik-gNMI/internal/routeros"
 )
 
 func logger() (*slog.Logger, *bytes.Buffer) {
@@ -146,4 +153,45 @@ func TestSubscribeLogsStartAndEnd(t *testing.T) {
 	if !strings.Contains(lines[1], "code=Canceled") {
 		t.Error(lines[1])
 	}
+}
+
+func device(t *testing.T) *routeros.Client {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte(`[]`)) }))
+	t.Cleanup(srv.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	f := &routeros.Fleet{Domain: "example.com", Port: port, Roots: roots,
+		Allow: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+		Lookup: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}}
+	c, err := f.Client("example", "u", "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestUnaryLogsRESTCalls(t *testing.T) {
+	c := device(t)
+	l, b := logger()
+	Unary(l)(ctxAs("alice"), &pb.GetRequest{}, &grpc.UnaryServerInfo{FullMethod: "/gnmi.gNMI/Get"}, func(ctx context.Context, _ any) (any, error) {
+		c.Rows(ctx, "interface")
+		c.Rows(ctx, "system/resource")
+		return nil, nil
+	})
+	want(t, b.String(), "rest_calls=2", "rest_ms=")
+}
+
+func TestStreamLogsRESTCalls(t *testing.T) {
+	c := device(t)
+	l, b := logger()
+	ss := &fakeStream{ctx: ctxAs("alice")}
+	Stream(l)(nil, ss, &grpc.StreamServerInfo{FullMethod: "/gnmi.gNMI/Subscribe"}, func(_ any, s grpc.ServerStream) error {
+		c.Rows(s.Context(), "interface")
+		return nil
+	})
+	want(t, b.String(), "rest_calls=1", "rest_ms=")
 }

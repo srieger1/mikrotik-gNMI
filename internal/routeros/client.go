@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -271,7 +272,30 @@ func IsMissing(err error) bool {
 // DefaultTimeout bounds a REST call whose context has no deadline.
 const DefaultTimeout = 10 * time.Second
 
+// Counter totals the REST calls made with contexts derived from WithCounter.
+type Counter struct {
+	calls, nanos atomic.Int64
+}
+
+type counterKey struct{}
+
+func WithCounter(ctx context.Context) (context.Context, *Counter) {
+	c := &Counter{}
+	return context.WithValue(ctx, counterKey{}, c), c
+}
+
+func (c *Counter) Calls() int64 { return c.calls.Load() }
+
+func (c *Counter) Elapsed() time.Duration { return time.Duration(c.nanos.Load()) }
+
 func (c *Client) do(ctx context.Context, method, resource string, body, out any) error {
+	if n, ok := ctx.Value(counterKey{}).(*Counter); ok {
+		start := time.Now()
+		defer func() {
+			n.calls.Add(1)
+			n.nanos.Add(int64(time.Since(start)))
+		}()
+	}
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)

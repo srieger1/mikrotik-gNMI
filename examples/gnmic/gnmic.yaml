@@ -1,0 +1,123 @@
+username: ${GNMIC_USERNAME}
+password: ${GNMIC_PASSWORD}
+tls-ca: /etc/gnmic/ca.pem
+encoding: proto
+
+targets:
+  router1:
+    address: agent.example.com:9339
+  switch1:
+    address: agent.example.com:9339
+
+subscriptions:
+  counters:
+    set-target: true
+    mode: stream
+    stream-mode: sample
+    sample-interval: 30s
+    paths:
+      - /interfaces/interface/state/counters
+      - /interfaces/interface/state/oper-status
+      - /interfaces/interface/state/admin-status
+      - /interfaces/interface/ethernet/state/counters
+  link:
+    set-target: true
+    mode: stream
+    stream-mode: sample
+    sample-interval: 30s
+    paths:
+      - /interfaces/interface/ethernet/state/negotiated-port-speed
+      - /interfaces/interface/ethernet/state/negotiated-duplex-mode
+      - /interfaces/interface/ethernet/poe/state
+      - /mikrotik-monitoring/poe
+      - /lacp
+  health:
+    set-target: true
+    mode: stream
+    stream-mode: sample
+    sample-interval: 60s
+    paths:
+      - /components
+      - /system/memory
+      - /system/cpus
+      - /system/state/up-time
+      - /system/mount-points
+      - /system/ntp/servers
+  bgp:
+    set-target: true
+    mode: stream
+    stream-mode: sample
+    sample-interval: 30s
+    paths:
+      - /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state
+      - /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/state/prefixes
+      - /mikrotik-monitoring/bgp-sessions
+  services:
+    set-target: true
+    mode: stream
+    stream-mode: sample
+    sample-interval: 60s
+    paths:
+      - /mikrotik-monitoring/dhcp-servers
+      - /mikrotik-monitoring/conntrack
+      - /access-points
+  slow:
+    set-target: true
+    mode: stream
+    stream-mode: sample
+    sample-interval: 300s
+    paths:
+      - /mikrotik-monitoring/containers
+      - /certificates/certificate/state/days-remaining
+
+outputs:
+  prometheus:
+    type: prometheus
+    listen: :9804
+    path: /metrics
+    expiration: 900s
+    metric-prefix: gnmi
+    event-processors:
+      - enums-to-numbers
+      - drop-indexes
+
+processors:
+  drop-indexes:
+    event-delete:
+      value-names:
+        - "/index$"
+  enums-to-numbers:
+    event-starlark:
+      source: |
+        maps = {
+          "/interfaces/interface/state/oper-status": {"UP": 1, "DOWN": 2, "TESTING": 3, "UNKNOWN": 4, "DORMANT": 5, "NOT_PRESENT": 6, "LOWER_LAYER_DOWN": 7},
+          "/interfaces/interface/state/admin-status": {"UP": 1, "DOWN": 2, "TESTING": 3},
+          "/interfaces/interface/ethernet/state/negotiated-duplex-mode": {"FULL": 1, "HALF": 0},
+          "/network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state": {"IDLE": 1, "CONNECT": 2, "ACTIVE": 3, "OPENSENT": 4, "OPENCONFIRM": 5, "ESTABLISHED": 6},
+          "/lacp/interfaces/interface/members/member/state/synchronization": {"IN_SYNC": 1, "OUT_SYNC": 0},
+          "/components/component/transceiver/state/present": {"PRESENT": 1, "NOT_PRESENT": 0},
+          "/components/component/state/oper-status": {"ACTIVE": 1, "INACTIVE": 0},
+          "/mikrotik-monitoring/poe/port/state/status": {"powered-on": 1, "waiting-for-load": 2, "disabled": 3, "overload": 4, "short-circuit": 5},
+        }
+        mbps = {"MB": 1, "GB": 1000}
+
+        def speed(name):
+          s = name.replace("SPEED_", "")
+          unit = s[-2:]
+          if unit in mbps and s[:-2].isdigit():
+            return int(s[:-2]) * mbps[unit]
+          return None
+
+        def apply(*events):
+          for e in events:
+            for k, v in list(e.values.items()):
+              if type(v) != "string":
+                continue
+              name = v.split(":")[-1]
+              if k.endswith("/negotiated-port-speed"):
+                n = speed(name)
+                if n != None:
+                  e.values[k] = n
+              elif k in maps and name in maps[k]:
+                e.values[k] = maps[k][name]
+          return events

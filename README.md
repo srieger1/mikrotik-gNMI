@@ -252,16 +252,81 @@ All settings are environment variables.
 The agent writes one line to standard output for every gNMI and gNOI call when it finishes, in `log/slog` text form:
 
 ```
-time=... level=INFO msg=request user=alice peer=203.0.113.5:51234 target=switch1 rpc=/gnmi.gNMI/Set ops=update:/system/config/hostname code=OK duration=41ms
+time=... level=INFO msg=request user=alice peer=203.0.113.5:51234 target=switch1 rpc=/gnmi.gNMI/Set ops=update:/system/config/hostname code=OK duration=41ms rest_calls=3 rest_ms=57
 ```
 
 - `user` is the `username` metadata, empty when absent. `target` is `Prefix.Target` for gNMI and the `target` metadata for gNOI. `rpc` is the full method name. `code` is the gRPC status code name.
 - `ops` lists the operations with their paths: `get:<path>`, `delete:<path>`, `replace:<path>`, `update:<path>`, and `subscribe:<mode>:<path>` (for STREAM, `<mode>` is `STREAM/<subscription mode>`). gNOI calls log no `ops`.
-- A Subscribe also logs a `msg=start` line when its first message arrives, because a stream can last for days. The `msg=request` line follows when it ends.
+- `rest_calls` is the number of REST requests the call sent to the device and `rest_ms` is the summed time of those requests in milliseconds. Requests run in parallel, so `rest_ms` can exceed `duration`. A cached `monitor` answer sends no request.
+- A Subscribe also logs a `msg=start` line when its first message arrives, because a stream can last for days. The `msg=request` line follows when it ends, and its `rest_calls` and `rest_ms` total the whole stream.
 - The log never contains the password, an `Update` value or a gNOI argument. Paths and other client-supplied text are quoted by slog, so a client cannot add lines.
 - Failed attempts are logged too, including calls with missing credentials. A call that is refused by the allow list or rejected by the device shows its `code`.
 - The log goes to standard output only. Collect it with the container's log driver or the RouterOS container `logging=yes`.
 
+## Monitoring with Prometheus
+Prometheus does not speak gNMI. [gnmic](https://gnmic.openconfig.net) subscribes to the agent and serves the values on `/metrics`. The sample `examples/gnmic/gnmic.yaml` does this for counters, link state, health, BGP, DHCP, Wi-Fi clients, containers and certificates. The results below come from gnmic 0.50.0 (commit `674204e7`) against a router, a PoE switch, a small access point and a 2.5G switch on RouterOS 7.25.
+```sh
+docker run --rm -p 9804:9804 -v "$PWD/examples/gnmic:/c" -v "$PWD/ca.pem:/etc/gnmic/ca.pem" \
+    -e GNMIC_USERNAME -e GNMIC_PASSWORD ghcr.io/openconfig/gnmic:latest --config /c/gnmic.yaml subscribe
+```
+Edit the sample first: `targets` holds one entry per device. The key is the device name that the agent receives as `Prefix.Target` (`set-target: true`), and `address` is the agent. `GNMIC_USERNAME` and `GNMIC_PASSWORD` are RouterOS credentials with read access, and `ca.pem` must verify the agent's certificate. A test in `internal/model` fails if a path in the sample is not a registered leaf.
+### What /metrics shows
+Metric names are `gnmi_` followed by the path without list keys, with `/` and `-` turned into `_`. Each list key becomes a label named after its list, for example `interface_name`, `session_address`, `container_name` and `certificate_name`. The BGP neighbour labels are `neighbor_neighbor_address` and `afi_safi_afi_safi_name`. Every series also has `target` (the device), `source` and `subscription_name`. Four devices gave 73 metric names and 2618 series.
+
+| Theme | Metrics (after `gnmi_`) | Notes |
+|---|---|---|
+| Interface counters | `interfaces_interface_state_counters_{in,out}_{octets,pkts,errors,discards}`, `interface_transitions` | Present for every interface. |
+| Unicast, multicast, broadcast, FCS | `..._counters_{in,out}_{unicast,multicast,broadcast}_pkts`, `in_fcs_errors` | Series exist only for ports whose chip reports them. |
+| Ethernet errors | `interfaces_interface_ethernet_state_counters_in_{crc_errors,fragment_frames,jabber_frames,oversize_frames,undersize_frames,mac_pause_frames}`, `out_mac_pause_frames` | Same rule. |
+| Status as numbers | `interfaces_interface_state_oper_status`, `admin_status` | See the number mapping below. |
+| Negotiated link | `interfaces_interface_ethernet_state_negotiated_port_speed` in Mbps (100, 1000, 2500, 10000), `negotiated_duplex_mode` | No series while the link is down. |
+| PoE | `interfaces_interface_ethernet_poe_state_{enabled,power_used}`, `mikrotik_monitoring_poe_port_state_{status,voltage,current}` | `power_used` in watts, `voltage` in volts, `current` in amperes. |
+| LACP | `lacp_interfaces_interface_members_member_state_{synchronization,collecting,distributing,aggregatable}` | Label `member_interface`. |
+| Health | `components_component_state_temperature_instant`, `components_component_fan_state_speed`, `components_component_state_oper_status` (power supplies), `components_component_transceiver_state_{present,fault_condition}` | Only on devices with the sensor. |
+| System | `system_memory_state_{physical,free,used}`, `system_cpus_cpu_state_total_instant`, `..._hardware_interrupt_instant`, `system_state_up_time`, `system_mount_points_mount_point_state_*`, `system_ntp_servers_server_state_{stratum,offset}` | Label `cpu_index` for each core. |
+| BGP | `network_instances_..._neighbor_state_{session_state,peer_as,last_established,enabled}`, `..._afi_safi_state_prefixes_received`, `mikrotik_monitoring_bgp_sessions_session_state_{messages,bytes}_{sent,received}`, `uptime` | `uptime` is nanoseconds. |
+| Services | `mikrotik_monitoring_dhcp_servers_server_state_leases_{total,bound}`, `mikrotik_monitoring_conntrack_state_{entries,max_entries}`, `access_points_..._client_rf_state_rssi`, `..._rx_phy_rate`, `..._tx_phy_rate`, `..._connection_time` | Wi-Fi labels are `access_point_hostname`, `ssid_name` and `client_mac`. |
+| Containers and certificates | `mikrotik_monitoring_containers_container_state_{running,memory_current,cpu_usage,restart_count}`, `certificates_certificate_state_days_remaining` | |
+
+The processors in the sample turn string enums into numbers, because the gnmic Prometheus output drops string values. The mapping is `oper-status` 1 up, 2 down, 3 testing, 4 unknown, 5 dormant, 6 not present, 7 lower layer down (the SNMP `ifOperStatus` numbers); `admin-status` 1 up, 2 down, 3 testing; BGP `session-state` 1 idle, 2 connect, 3 active, 4 opensent, 5 openconfirm, 6 established; `negotiated-duplex-mode` 1 full, 0 half; LACP `synchronization` 1 in sync, 0 out of sync; transceiver `present` 1 or 0; power supply `oper-status` 1 active, 0 inactive; PoE `status` 1 powered on, 2 waiting for load, 3 disabled, 4 overload, 5 short circuit. A value not in a table stays a string and is dropped. `negotiated-port-speed` is converted to Mbps.
+### Encoding and what gnmic drops
+- Both `proto` and `json_ietf` gave the same 73 metric names and 2618 series with the sample processors, on all four devices. JSON_IETF sends `uint64`, `int64` and `decimal64` as strings and gnmic converts numeric strings to floats, so counters stay numeric. The sample uses `proto`, which needs no conversion and carries identities without a module prefix. With `json_ietf` an identity such as `openconfig-if-ethernet:SPEED_10GB` carries its module, which the processor strips.
+- Without the processors, both encodings drop every enum, identity and other string, and keep numbers and booleans (as 1 and 0).
+- Leaf-lists are dropped. The Wi-Fi `ipv4-address` and the certificate `subject-alt-names` do not appear.
+- Strings such as descriptions, vendor names and MAC addresses are not exported. `strings-as-labels` is off, because a label that changes creates a new series.
+- Prometheus values are 64-bit floats, so a counter above 2^53 loses its last bits.
+- Counters are cumulative and reset when RouterOS restarts, so use `rate()` or `increase()`. A base counter reads 0 when RouterOS omits it. Unicast, multicast, broadcast, FCS and the ethernet error counters are absent on chips that do not report them, so do not alert on a missing series.
+- `expiration: 900s` keeps a series for fifteen minutes without a sample, longer than the 300 s container and certificate interval. A device that goes away stops being reported after that.
+### Monitoring audit
+What the agent exposes for monitoring: interface and ethernet counters, operational and administrative state, negotiated speed and duplex, transceiver presence and fault, PoE power and state, LACP members, temperatures, fans and power supplies, memory, per-core CPU, mounts, NTP state, BGP neighbour state, prefix counts and message counters, DHCP lease counts, connection tracking, Wi-Fi clients, container state and certificate expiry. Link flaps are visible as `interface_transitions` and as ON_CHANGE updates of `oper-status`.
+
+What an exporter gets: everything above that is numeric or maps to a number in the sample processors. What it does not get is listed here, with the reason.
+- Firewall rule hit counters: a rule has no stable identity (`.id` or a free-text comment), and OpenConfig has no counters for them.
+- DHCP pool usage: it needs range arithmetic over multi-range pools and a join to the used addresses.
+- The legacy CAPsMAN registration table: the field set differs and the tables are being phased out.
+- Queue and fast-path counters, per-port transmit queue drops: the switch chips used here do not report them.
+- Optical power and temperature on modules without DDM, and on any module in the lab: the modules tested are passive copper cables, so those leaves are not verified on hardware.
+- LACP partner id and key, BGP established transitions, serial numbers, and per-queue or per-VLAN traffic: RouterOS does not report them through REST, or they need another data source.
+### REST load and sample intervals
+Every sample of a leaf is one or more REST calls to the device. The audit log records them as `rest_calls` and `rest_ms`. The table comes from four devices sampled at 10 s for three minutes with every theme in the sample subscribed (about 19 samples per stream), taken from the end-of-stream lines. It shows REST calls per sample and the summed call time per sample, with `GNMI_MONITOR_TTL=30s`. With the cache off (`GNMI_MONITOR_TTL=0`) the `link` theme took 7 to 10 calls and `health` 12, and the other themes were unchanged. The cache only saves the `monitor` calls of the `link` and `health` themes.
+
+| Theme | Calls | Router | PoE switch | Access point | 2.5G switch |
+|---|---|---|---|---|---|
+| `counters` (interfaces and ethernet counters, status) | 6 | 3190 ms | 609 ms | 938 ms | 2331 ms |
+| `link` (speed, PoE, LACP) | 5 to 6 | 2040 ms | 397 ms | 636 ms | 1341 ms |
+| `health` (components, memory, CPU, mounts, NTP) | 11 | 4898 ms | 860 ms | 1550 ms | 3929 ms |
+| `bgp` | 6 | 3334 ms | 322 ms | 461 ms | 1731 ms |
+| `services` (DHCP, conntrack, Wi-Fi) | 5 | 2080 ms | 245 ms | 330 ms | 1737 ms |
+| `slow` (containers, certificates) | 3 | 314 ms | 103 ms | 142 ms | 123 ms |
+
+Everything at 10 s is about 36 calls per round, or 216 calls a minute per device. The router spends 15.9 s of summed call time in each 10 s round, so its REST service has about 1.6 requests open at any moment. The intervals in the sample file lower this to about 60 calls a minute per device (157 to 165 calls over a 161 s run, including the first sample of each stream).
+- `counters`: 30 s. Counter data is a rate, and 82 interfaces on the router cost 3.2 s of call time per sample.
+- `link` and `bgp`: 30 s. Monitor answers are reused for 30 s anyway.
+- `health` and `services`: 60 s. Temperatures, memory and lease counts change slowly.
+- `slow`: 300 s. Containers and certificates change in minutes or days.
+- Anything below 5 s is refused by the agent.
+
+The device CPU was read with `/system resource get cpu-load` over SSH while the streams ran. These are single instantaneous readings that include the SSH login, so treat them as rough. At the sample intervals, all 16 readings on the four devices were 0 to 16 %. At 10 s with every theme, the readings were 1 to 46 % on three devices and 2 to 73 % on the access point, with the highest right after the streams started.
 ## TLS for the agent
 
 The agent needs one certificate and private key to serve gNMI. Devices need none for the agent, because it only verifies their public certificates. The key must be an unencrypted PEM file. There is no plaintext mode, because gNMI sends the password in request metadata.
@@ -294,6 +359,7 @@ RouterOS exports a private key only when you give a passphrase, and then encrypt
 | `internal/gnoisrv` | gNOI System: Ping, Traceroute, Time and Reboot. |
 | `internal/routeros` | Target resolution, allow list, and the REST client. |
 | `internal/tlsreload` | Serves the newest certificate pair and reloads it without a restart. |
+| `examples/gnmic` | Sample gnmic configuration that exports the leaves to Prometheus. |
 | `rsc/` | Example RouterOS deploy script. |
 
 

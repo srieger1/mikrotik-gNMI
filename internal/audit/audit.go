@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/n4tash4/mikrotik-gNMI/internal/model"
+	"github.com/n4tash4/mikrotik-gNMI/internal/routeros"
 )
 
 // request is what the log line says about one call.
@@ -23,10 +24,12 @@ type request struct {
 	user, peer, target, rpc string
 	ops                     []string
 	start                   time.Time
+	rest                    *routeros.Counter
 }
 
-func newRequest(ctx context.Context, rpc string) *request {
+func newRequest(ctx context.Context, rpc string) (*request, context.Context) {
 	r := &request{rpc: rpc, start: time.Now()}
+	ctx, r.rest = routeros.WithCounter(ctx)
 	if md, ok := metadata.FromIncomingContext(ctx); ok {
 		if v := md.Get("username"); len(v) > 0 {
 			r.user = v[0]
@@ -38,7 +41,7 @@ func newRequest(ctx context.Context, rpc string) *request {
 	if p, ok := peer.FromContext(ctx); ok && p.Addr != nil {
 		r.peer = p.Addr.String()
 	}
-	return r
+	return r, ctx
 }
 
 func (r *request) attrs() []any {
@@ -49,7 +52,8 @@ func (r *request) attrs() []any {
 }
 
 func (r *request) done(l *slog.Logger, err error) {
-	l.Info("request", append(r.attrs(), "code", status.Code(err).String(), "duration", time.Since(r.start).Round(time.Millisecond))...)
+	l.Info("request", append(r.attrs(), "code", status.Code(err).String(), "duration", time.Since(r.start).Round(time.Millisecond),
+		"rest_calls", r.rest.Calls(), "rest_ms", r.rest.Elapsed().Milliseconds())...)
 }
 
 func join(prefix, p *pb.Path) string {
@@ -99,7 +103,7 @@ func (r *request) describe(req any) {
 // Unary logs each unary call when it finishes.
 func Unary(l *slog.Logger) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
-		r := newRequest(ctx, info.FullMethod)
+		r, ctx := newRequest(ctx, info.FullMethod)
 		r.describe(req)
 		resp, err := h(ctx, req)
 		r.done(l, err)
@@ -111,8 +115,11 @@ type stream struct {
 	grpc.ServerStream
 	l     *slog.Logger
 	r     *request
+	ctx   context.Context
 	first bool
 }
+
+func (s *stream) Context() context.Context { return s.ctx }
 
 // RecvMsg reads the target and subscriptions from the first Subscribe message
 // and logs a start line, because a stream can last for days.
@@ -129,7 +136,8 @@ func (s *stream) RecvMsg(m any) error {
 // Stream logs each streaming call when it starts and when it finishes.
 func Stream(l *slog.Logger) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, h grpc.StreamHandler) error {
-		w := &stream{ServerStream: ss, l: l, r: newRequest(ss.Context(), info.FullMethod)}
+		r, ctx := newRequest(ss.Context(), info.FullMethod)
+		w := &stream{ServerStream: ss, l: l, r: r, ctx: ctx}
 		err := h(srv, w)
 		w.r.done(l, err)
 		return err
