@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -48,6 +49,9 @@ type Fleet struct {
 	Lookup func(ctx context.Context, host string) ([]netip.Addr, error)
 
 	hc *http.Client
+
+	gateMu sync.Mutex
+	gates  map[string]*gate
 }
 
 func (f *Fleet) init() {
@@ -116,7 +120,7 @@ func (f *Fleet) Client(target, user, pass string) (*Client, error) {
 	return &Client{
 		base: "https://" + net.JoinHostPort(host, f.Port) + "/rest",
 		user: user, pass: pass, http: f.hc,
-		host: host, port: f.Port, lookup: f.Lookup, allow: f.allowed,
+		host: host, port: f.Port, fleet: f, lookup: f.Lookup, allow: f.allowed,
 	}, nil
 }
 
@@ -126,6 +130,7 @@ type Client struct {
 	host, port       string
 	lookup           func(ctx context.Context, host string) ([]netip.Addr, error)
 	allow            func(netip.Addr) bool
+	fleet            *Fleet
 }
 
 // Addrs returns the addresses the device is reached at, and the address it
@@ -289,18 +294,6 @@ func (c *Counter) Calls() int64 { return c.calls.Load() }
 func (c *Counter) Elapsed() time.Duration { return time.Duration(c.nanos.Load()) }
 
 func (c *Client) do(ctx context.Context, method, resource string, body, out any) error {
-	if n, ok := ctx.Value(counterKey{}).(*Counter); ok {
-		start := time.Now()
-		defer func() {
-			n.calls.Add(1)
-			n.nanos.Add(int64(time.Since(start)))
-		}()
-	}
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
-		defer cancel()
-	}
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -312,6 +305,25 @@ func (c *Client) do(ctx context.Context, method, resource string, body, out any)
 	req, err := http.NewRequestWithContext(ctx, method, c.base+"/"+strings.TrimLeft(resource, "/"), rd)
 	if err != nil {
 		return err
+	}
+	_, hasDeadline := ctx.Deadline()
+	release, err := c.fleet.acquire(ctx, c.host, isCPURead(method, resource))
+	if err != nil {
+		return err
+	}
+	defer release()
+	if n, ok := ctx.Value(counterKey{}).(*Counter); ok {
+		start := time.Now()
+		defer func() {
+			n.calls.Add(1)
+			n.nanos.Add(int64(time.Since(start)))
+		}()
+	}
+	if !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
+		defer cancel()
+		req = req.WithContext(ctx)
 	}
 	req.SetBasicAuth(c.user, c.pass)
 	if body != nil {

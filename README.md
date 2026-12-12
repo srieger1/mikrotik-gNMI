@@ -319,7 +319,14 @@ Every sample of a leaf is one or more REST calls to the device. The audit log re
 | `services` (DHCP, conntrack, Wi-Fi) | 5 | 2080 ms | 245 ms | 330 ms | 1737 ms |
 | `slow` (containers, certificates) | 3 | 314 ms | 103 ms | 142 ms | 123 ms |
 
-Everything at 10 s is about 36 calls per round, or 216 calls a minute per device. The router spends 15.9 s of summed call time in each 10 s round, so its REST service has about 1.6 requests open at any moment. The intervals in the sample file lower this to about 60 calls a minute per device (157 to 165 calls over a 161 s run, including the first sample of each stream).
+Everything at 10 s is about 36 calls per round, or 216 calls a minute per device. The intervals in the sample file lower this to about 60 calls a minute per device (157 to 165 calls over a 161 s run, including the first sample of each stream). The call times in the table were measured before the limit below existed.
+
+The agent never has more than 2 REST calls open to one device. The limit covers every request and subscription, and Set and gNOI calls, because they share one queue per device. Calls wait in that queue in arrival order, and a call never passes one that arrived before it. The queue exists only while a device has calls open or waiting.
+
+The CPU read runs alone and first. `GET system/resource` and `GET system/resource/cpu` start only when no other call to that device is open, and nothing else starts until they finish. Within one Get request, these reads finish before the request's other calls start. The reason is that `cpu-load` is an instantaneous reading, and it would otherwise include the agent's own burst of calls.
+
+A request's deadline covers its wait in the queue and the call. A call whose deadline ends while it waits leaves the queue and sends nothing. A request without a deadline gets the 10 s call timeout, which starts when the call gets its slot, so queueing never causes a timeout. A request without a deadline waits until its context ends.
+
 - `counters`: 30 s. Counter data is a rate, and 82 interfaces on the router cost 3.2 s of call time per sample.
 - `link` and `bgp`: 30 s. Monitor answers are reused for 30 s anyway.
 - `health` and `services`: 60 s. Temperatures, memory and lease counts change slowly.

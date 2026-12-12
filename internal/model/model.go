@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -142,12 +143,10 @@ type Model struct {
 	entries []*entry
 	// Now is the clock used for values derived from uptimes.
 	Now func() time.Time
-	// Parallel is how many REST calls a Get may have open at once.
-	Parallel int
 }
 
 func New() *Model {
-	m := &Model{Now: time.Now, Parallel: 6}
+	m := &Model{Now: time.Now}
 	m.addSystem()
 	m.addPlatform()
 	m.addInterfaces()
@@ -379,21 +378,31 @@ func monitorCall(res string) (string, map[string]any, bool) {
 	return rest[:i] + "/monitor", map[string]any{"numbers": rest[i+1:], "once": ""}, true
 }
 
-// prefetch reads resources in parallel, at most n at once.
-func (c *cache) prefetch(resources []string, n int) error {
-	if n < 1 {
-		n = 1
+// prefetch reads the CPU resources first and alone, then the rest at once.
+// The per-device gate in routeros caps the calls in flight.
+func (c *cache) prefetch(resources []string) error {
+	var cpu, rest []string
+	for _, r := range resources {
+		if slices.Contains(routeros.CPUResources, r) {
+			cpu = append(cpu, r)
+		} else {
+			rest = append(rest, r)
+		}
 	}
-	sem := make(chan struct{}, n)
+	if err := c.fetchAll(cpu); err != nil {
+		return err
+	}
+	return c.fetchAll(rest)
+}
+
+func (c *cache) fetchAll(resources []string) error {
 	var wg sync.WaitGroup
 	var once sync.Once
 	var first error
 	for _, r := range resources {
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(r string) {
 			defer wg.Done()
-			defer func() { <-sem }()
 			if _, err := c.fetch(r); err != nil {
 				once.Do(func() { first = err })
 			}
@@ -523,7 +532,7 @@ func (m *Model) Get(ctx context.Context, dev Device, paths []*pb.Path, typ pb.Ge
 		sels = append(sels, s)
 	}
 	c := newCache(ctx, dev)
-	if err := c.prefetch(order, m.Parallel); err != nil {
+	if err := c.prefetch(order); err != nil {
 		return nil, err
 	}
 	seen := map[string]bool{}
