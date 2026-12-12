@@ -2,6 +2,10 @@ username: ${GNMIC_USERNAME}
 password: ${GNMIC_PASSWORD}
 tls-ca: /etc/gnmic/ca.pem
 encoding: proto
+# The api-server also serves a control API (add and remove targets). Reach it only from the monitoring host.
+api-server:
+  address: :7890
+  enable-metrics: true
 
 targets:
   router1:

@@ -271,6 +271,8 @@ docker run --rm -p 9804:9804 -v "$PWD/examples/gnmic:/c" -v "$PWD/ca.pem:/etc/gn
     -e GNMIC_USERNAME -e GNMIC_PASSWORD ghcr.io/openconfig/gnmic:latest --config /c/gnmic.yaml subscribe
 ```
 Edit the sample first: `targets` holds one entry per device. The key is the device name that the agent receives as `Prefix.Target` (`set-target: true`), and `address` is the agent. `GNMIC_USERNAME` and `GNMIC_PASSWORD` are RouterOS credentials with read access, and `ca.pem` must verify the agent's certificate. A test in `internal/model` fails if a path in the sample is not a registered leaf.
+### gnmic's own metrics
+The sample enables gnmic's `api-server` on `:7890` with `enable-metrics: true`. `/metrics` on that port serves gnmic's own `gnmic_` series (subscription and target state, message counts, output writes). The Prometheus output stays on `:9804` and still carries the device data, so Prometheus scrapes both ports. The api-server also serves a control API that adds and removes targets, and it has no authentication by default. Reach `:7890` only from the monitoring host.
 ### What /metrics shows
 Metric names are `gnmi_` followed by the path without list keys, with `/` and `-` turned into `_`. Each list key becomes a label named after its list, for example `interface_name`, `session_address`, `container_name` and `certificate_name`. The BGP neighbour labels are `neighbor_neighbor_address` and `afi_safi_afi_safi_name`. Every series also has `target` (the device), `source` and `subscription_name`. Four devices gave 73 metric names and 2618 series.
 
