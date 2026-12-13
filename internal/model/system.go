@@ -12,7 +12,6 @@ import (
 var (
 	tIdentity = &Table{Resource: "system/identity", Single: true}
 	tResource = &Table{Resource: "system/resource", Single: true}
-	tCPU      = &Table{Resource: "system/resource/cpu"}
 	tClock    = &Table{Resource: "system/clock", Single: true}
 	tBoard    = &Table{Resource: "system/routerboard", Single: true}
 	tNTP      = &Table{Resource: "system/ntp/client", Single: true}
@@ -302,23 +301,6 @@ func (m *Model) addSystem() {
 	m.add("/system/memory/state/physical", tResource, noKeys, Uint64, uintField("total-memory"))
 	m.add("/system/memory/state/free", tResource, noKeys, Uint64, uintField("free-memory"))
 	m.add("/system/memory/state/used", tResource, noKeys, Uint64, sub("total-memory", "free-memory"))
-
-	all := keyFns{"index": keyConst("ALL")}
-	m.add("/system/cpus/cpu[index]/state/index", tResource, all, String, constant("ALL"))
-	m.add("/system/cpus/cpu[index]/state/total/instant", tResource, all, Uint32, uintField("cpu-load"))
-	core := keyFns{"index": func(r Row) (string, bool) {
-		s, _ := r["cpu"].(string)
-		n := strings.TrimPrefix(s, "cpu")
-		_, err := strconv.ParseUint(n, 10, 32)
-		return n, err == nil && n != ""
-	}}
-	m.add("/system/cpus/cpu[index]/state/index", tCPU, core, Uint32, func(r Row) (any, bool) {
-		k, ok := core["index"](r)
-		n, _ := strconv.ParseUint(k, 10, 32)
-		return n, ok
-	})
-	m.add("/system/cpus/cpu[index]/state/total/instant", tCPU, core, Uint32, uintField("load"))
-	m.add("/system/cpus/cpu[index]/state/hardware-interrupt/instant", tCPU, core, Uint32, uintField("irq"))
 
 	mounts := keyFns{"name": keyField("name")}
 	const mp = "/system/mount-points/mount-point[name]/state/"

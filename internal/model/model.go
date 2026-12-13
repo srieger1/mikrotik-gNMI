@@ -13,7 +13,6 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -378,23 +377,8 @@ func monitorCall(res string) (string, map[string]any, bool) {
 	return rest[:i] + "/monitor", map[string]any{"numbers": rest[i+1:], "once": ""}, true
 }
 
-// prefetch reads the CPU resources first and alone, then the rest at once.
-// The per-device gate in routeros caps the calls in flight.
-func (c *cache) prefetch(resources []string) error {
-	var cpu, rest []string
-	for _, r := range resources {
-		if slices.Contains(routeros.CPUResources, r) {
-			cpu = append(cpu, r)
-		} else {
-			rest = append(rest, r)
-		}
-	}
-	if err := c.fetchAll(cpu); err != nil {
-		return err
-	}
-	return c.fetchAll(rest)
-}
-
+// fetchAll reads the resources at once. The per-device gate in routeros caps
+// the calls in flight.
 func (c *cache) fetchAll(resources []string) error {
 	var wg sync.WaitGroup
 	var once sync.Once
@@ -532,7 +516,7 @@ func (m *Model) Get(ctx context.Context, dev Device, paths []*pb.Path, typ pb.Ge
 		sels = append(sels, s)
 	}
 	c := newCache(ctx, dev)
-	if err := c.prefetch(order); err != nil {
+	if err := c.fetchAll(order); err != nil {
 		return nil, err
 	}
 	seen := map[string]bool{}

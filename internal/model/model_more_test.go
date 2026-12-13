@@ -17,10 +17,6 @@ import (
 func fullFixture() *fakeDevice {
 	d := fixture()
 	add := map[string][]Row{
-		"system/resource/cpu": {
-			{".id": "*0", "cpu": "cpu0", "load": "9", "irq": "0", "disk": "0"},
-			{".id": "*1", "cpu": "cpu1", "load": "5", "irq": "1", "disk": "0"},
-		},
 		"system/health": {
 			{".id": "*11", "name": "cpu-temperature", "type": "C", "value": "49"},
 			{".id": "*33", "name": "switch-temperature", "type": "C", "value": "57.5"},
@@ -147,9 +143,6 @@ func TestSystemExtras(t *testing.T) {
 		"/system/memory/state/free":                                                      uint64(284155904),
 		"/system/memory/state/used":                                                      uint64(536870912 - 284155904),
 		"/system/state/up-time":                                                          uint64((7*24+3*24+15)*time.Hour + 12*time.Minute + 29*time.Second),
-		"/system/cpus/cpu[index=0]/state/total/instant":                                  uint64(9),
-		"/system/cpus/cpu[index=1]/state/hardware-interrupt/instant":                     uint64(1),
-		"/system/cpus/cpu[index=ALL]/state/total/instant":                                uint64(12),
 		"/system/mount-points/mount-point[name=flash]/state/size":                        uint64(134),
 		"/system/mount-points/mount-point[name=flash]/state/utilized":                    uint64(30),
 		"/system/mount-points/mount-point[name=storage]/state/available":                 uint64(27516),

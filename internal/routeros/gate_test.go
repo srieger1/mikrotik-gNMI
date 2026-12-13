@@ -2,10 +2,15 @@ package routeros
 
 import (
 	"context"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/n4tash4/mikrotik-gNMI/internal/metrics"
 )
 
 func waitFor(t *testing.T, cond func() bool) {
@@ -34,9 +39,9 @@ func gateCount(f *Fleet) int {
 	return len(f.gates)
 }
 
-func mustAcquire(t *testing.T, f *Fleet, ctx context.Context, exclusive bool) func() {
+func mustAcquire(t *testing.T, f *Fleet, ctx context.Context) func() {
 	t.Helper()
-	rel, err := f.acquire(ctx, "h", exclusive)
+	rel, err := f.acquire(ctx, "h", "t")
 	if err != nil {
 		t.Error(err)
 		return func() {}
@@ -45,14 +50,14 @@ func mustAcquire(t *testing.T, f *Fleet, ctx context.Context, exclusive bool) fu
 }
 
 func TestGateCapsInflightAtTwo(t *testing.T) {
-	f := &Fleet{}
+	f := &Fleet{Metrics: metrics.New()}
 	var cur, peak atomic.Int32
 	var wg sync.WaitGroup
 	for i := 0; i < 12; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			rel := mustAcquire(t, f, context.Background(), false)
+			rel := mustAcquire(t, f, context.Background())
 			n := cur.Add(1)
 			for {
 				p := peak.Load()
@@ -74,67 +79,8 @@ func TestGateCapsInflightAtTwo(t *testing.T) {
 	}
 }
 
-func TestGateExclusiveRunsAlone(t *testing.T) {
-	f := &Fleet{}
-	bg := context.Background()
-	r1 := mustAcquire(t, f, bg, false)
-	got := make(chan func())
-	go func() { got <- mustAcquire(t, f, bg, true) }()
-	waitFor(t, func() bool { return queued(f, "h") == 1 })
-	shared := make(chan func())
-	go func() { shared <- mustAcquire(t, f, bg, false) }()
-	waitFor(t, func() bool { return queued(f, "h") == 2 })
-	select {
-	case <-got:
-		t.Fatal("exclusive started while a call was in flight")
-	case <-shared:
-		t.Fatal("shared call passed the queued exclusive call")
-	case <-time.After(20 * time.Millisecond):
-	}
-	r1()
-	rx := <-got
-	select {
-	case <-shared:
-		t.Fatal("shared call started during the exclusive call")
-	case <-time.After(20 * time.Millisecond):
-	}
-	rx()
-	(<-shared)()
-}
-
-func TestGateFIFOWithoutStarvation(t *testing.T) {
-	f := &Fleet{}
-	bg := context.Background()
-	r1 := mustAcquire(t, f, bg, false)
-	r2 := mustAcquire(t, f, bg, false)
-	var mu sync.Mutex
-	var order []string
-	var wg sync.WaitGroup
-	for i, c := range []struct {
-		name string
-		excl bool
-	}{{"excl", true}, {"late1", false}, {"late2", false}} {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			rel := mustAcquire(t, f, bg, c.excl)
-			mu.Lock()
-			order = append(order, c.name)
-			mu.Unlock()
-			rel()
-		}()
-		waitFor(t, func() bool { return queued(f, "h") == i+1 })
-	}
-	r1()
-	r2()
-	wg.Wait()
-	if order[0] != "excl" {
-		t.Errorf("order = %v, the exclusive call was starved", order)
-	}
-}
-
-func TestGateNoDeadlockMixed(t *testing.T) {
-	f := &Fleet{}
+func TestGateNoDeadlock(t *testing.T) {
+	f := &Fleet{Metrics: metrics.New()}
 	done := make(chan struct{})
 	go func() {
 		var wg sync.WaitGroup
@@ -143,7 +89,7 @@ func TestGateNoDeadlockMixed(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for j := 0; j < 20; j++ {
-					rel := mustAcquire(t, f, context.Background(), (i+j)%5 == 0)
+					rel := mustAcquire(t, f, context.Background())
 					time.Sleep(50 * time.Microsecond)
 					rel()
 				}
@@ -160,20 +106,20 @@ func TestGateNoDeadlockMixed(t *testing.T) {
 }
 
 func TestGateDeadlineLeavesQueueAndFreesSlot(t *testing.T) {
-	f := &Fleet{}
+	f := &Fleet{Metrics: metrics.New()}
 	bg := context.Background()
-	r1 := mustAcquire(t, f, bg, false)
-	r2 := mustAcquire(t, f, bg, false)
+	r1 := mustAcquire(t, f, bg)
+	r2 := mustAcquire(t, f, bg)
 	ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
 	defer cancel()
-	if _, err := f.acquire(ctx, "h", false); err != context.DeadlineExceeded {
+	if _, err := f.acquire(ctx, "h", "t"); err != context.DeadlineExceeded {
 		t.Fatalf("err = %v, want deadline exceeded", err)
 	}
 	if queued(f, "h") != 0 {
 		t.Error("expired waiter is still queued")
 	}
 	r1()
-	r3 := mustAcquire(t, f, bg, false)
+	r3 := mustAcquire(t, f, bg)
 	r2()
 	r3()
 	if gateCount(f) != 0 {
@@ -181,35 +127,15 @@ func TestGateDeadlineLeavesQueueAndFreesSlot(t *testing.T) {
 	}
 }
 
-func TestGateCancelledExclusiveHeadUnblocksFollowers(t *testing.T) {
-	f := &Fleet{}
-	bg := context.Background()
-	r1 := mustAcquire(t, f, bg, false)
-	ctx, cancel := context.WithCancel(bg)
-	errc := make(chan error, 1)
-	go func() { _, err := f.acquire(ctx, "h", true); errc <- err }()
-	waitFor(t, func() bool { return queued(f, "h") == 1 })
-	follower := make(chan func())
-	go func() { follower <- mustAcquire(t, f, bg, false) }()
-	waitFor(t, func() bool { return queued(f, "h") == 2 })
-	cancel()
-	if err := <-errc; err != context.Canceled {
-		t.Fatalf("err = %v", err)
-	}
-	select {
-	case rel := <-follower:
-		rel()
-	case <-time.After(5 * time.Second):
-		t.Fatal("follower stayed blocked behind a cancelled exclusive call")
-	}
-	r1()
-}
-
 func TestExpiredRequestSendsNothing(t *testing.T) {
 	c := testClient(t)
-	hold, err := c.fleet.acquire(context.Background(), c.host, true)
-	if err != nil {
-		t.Fatal(err)
+	var holds []func()
+	for range MaxInflight {
+		hold, err := c.fleet.acquire(context.Background(), c.host, c.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		holds = append(holds, hold)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
@@ -220,8 +146,78 @@ func TestExpiredRequestSendsNothing(t *testing.T) {
 	if n.Calls() != 0 {
 		t.Errorf("calls = %d, want 0", n.Calls())
 	}
-	hold()
+	for _, hold := range holds {
+		hold()
+	}
 	if _, err := c.Rows(context.Background(), "system/resource"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func gateCounters(t *testing.T, f *Fleet) (waits, seconds float64) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	f.Metrics.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	for _, l := range strings.Split(rec.Body.String(), "\n") {
+		if v, ok := strings.CutPrefix(l, `mikrotik_gnmi_rest_gate_waits_total{target="t"} `); ok {
+			waits, _ = strconv.ParseFloat(v, 64)
+		}
+		if v, ok := strings.CutPrefix(l, `mikrotik_gnmi_rest_gate_wait_seconds_total{target="t"} `); ok {
+			seconds, _ = strconv.ParseFloat(v, 64)
+		}
+	}
+	return waits, seconds
+}
+
+func TestGateWaitCounterIgnoresCallsThatGetASlot(t *testing.T) {
+	f := &Fleet{Metrics: metrics.New()}
+	bg := context.Background()
+	r1 := mustAcquire(t, f, bg)
+	r2 := mustAcquire(t, f, bg)
+	r1()
+	r2()
+	r3 := mustAcquire(t, f, bg)
+	r3()
+	if w, s := gateCounters(t, f); w != 0 || s != 0 {
+		t.Errorf("waits = %v, seconds = %v, want 0 and 0", w, s)
+	}
+}
+
+func TestGateWaitCounterCountsQueuedCalls(t *testing.T) {
+	f := &Fleet{Metrics: metrics.New()}
+	bg := context.Background()
+	r1 := mustAcquire(t, f, bg)
+	r2 := mustAcquire(t, f, bg)
+	got := make(chan func())
+	go func() { got <- mustAcquire(t, f, bg) }()
+	waitFor(t, func() bool { return queued(f, "h") == 1 })
+	time.Sleep(20 * time.Millisecond)
+	r1()
+	r3 := <-got
+	r2()
+	r3()
+	w, s := gateCounters(t, f)
+	if w != 1 {
+		t.Errorf("waits = %v, want 1", w)
+	}
+	if s < 0.02 {
+		t.Errorf("seconds = %v, want at least 0.02", s)
+	}
+}
+
+func TestGateWaitCounterCountsCallsThatGiveUp(t *testing.T) {
+	f := &Fleet{Metrics: metrics.New()}
+	bg := context.Background()
+	r1 := mustAcquire(t, f, bg)
+	r2 := mustAcquire(t, f, bg)
+	ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
+	defer cancel()
+	if _, err := f.acquire(ctx, "h", "t"); err != context.DeadlineExceeded {
+		t.Fatalf("err = %v, want deadline exceeded", err)
+	}
+	r1()
+	r2()
+	if w, s := gateCounters(t, f); w != 1 || s < 0.02 {
+		t.Errorf("waits = %v, seconds = %v, want 1 and at least 0.02", w, s)
 	}
 }

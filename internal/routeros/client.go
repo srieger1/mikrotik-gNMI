@@ -366,7 +366,7 @@ func (c *Client) do(ctx context.Context, method, resource string, body, out any)
 		return err
 	}
 	_, hasDeadline := ctx.Deadline()
-	release, err := c.fleet.acquire(ctx, c.host, isCPURead(method, resource))
+	release, err := c.fleet.acquire(ctx, c.host, c.target)
 	if err != nil {
 		return err
 	}

@@ -15,13 +15,15 @@ import (
 const MaxTargets = 256
 
 type Metrics struct {
-	reg      *prometheus.Registry
-	requests *prometheus.CounterVec
-	errors   *prometheus.CounterVec
-	duration *prometheus.HistogramVec
-	inFlight *prometheus.GaugeVec
-	rpcs     *prometheus.CounterVec
-	subs     *prometheus.GaugeVec
+	reg       *prometheus.Registry
+	requests  *prometheus.CounterVec
+	errors    *prometheus.CounterVec
+	duration  *prometheus.HistogramVec
+	inFlight  *prometheus.GaugeVec
+	gateWaits *prometheus.CounterVec
+	gateSecs  *prometheus.CounterVec
+	rpcs      *prometheus.CounterVec
+	subs      *prometheus.GaugeVec
 
 	mu     sync.Mutex
 	labels map[string]struct{}
@@ -46,6 +48,14 @@ func New() *Metrics {
 		Name: "mikrotik_gnmi_rest_in_flight",
 		Help: "REST requests holding a slot on a device.",
 	}, []string{"target"})
+	m.gateWaits = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "mikrotik_gnmi_rest_gate_waits_total",
+		Help: "REST requests that had to queue because every slot on the device was taken.",
+	}, []string{"target"})
+	m.gateSecs = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "mikrotik_gnmi_rest_gate_wait_seconds_total",
+		Help: "Seconds REST requests spent queued for a slot on the device.",
+	}, []string{"target"})
 	m.rpcs = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "mikrotik_gnmi_rpc_requests_total",
 		Help: "gNMI and gNOI calls by full method and gRPC code.",
@@ -54,7 +64,7 @@ func New() *Metrics {
 		Name: "mikrotik_gnmi_subscriptions_active",
 		Help: "Open Subscribe streams.",
 	}, []string{"target", "mode"})
-	m.reg.MustRegister(m.requests, m.errors, m.duration, m.inFlight, m.rpcs, m.subs,
+	m.reg.MustRegister(m.requests, m.errors, m.duration, m.inFlight, m.gateWaits, m.gateSecs, m.rpcs, m.subs,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }
@@ -80,6 +90,16 @@ func (m *Metrics) Label(target string) string {
 // InFlight adds delta to the gauge of REST requests holding a slot.
 func (m *Metrics) InFlight(target string, delta float64) {
 	m.inFlight.WithLabelValues(m.Label(target)).Add(delta)
+}
+
+// GateQueued counts one REST request that found every slot on the device taken.
+func (m *Metrics) GateQueued(target string) {
+	m.gateWaits.WithLabelValues(m.Label(target)).Inc()
+}
+
+// GateWaited adds the time a queued request waited, whether it got a slot or gave up.
+func (m *Metrics) GateWaited(target string, d time.Duration) {
+	m.gateSecs.WithLabelValues(m.Label(target)).Add(d.Seconds())
 }
 
 // ObserveREST records one finished REST exchange. errClass is empty on success.

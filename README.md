@@ -32,7 +32,6 @@ Read-only unless the last column says otherwise.
 | `/system/state` (hostname, software-version, boot-time, up-time, current-datetime) | `system/identity`, `system/resource`, `system/clock` | `config/hostname` |
 | `/system/clock` (timezone-name) | `system/clock` | `config/timezone-name` |
 | `/system/memory/state` (physical, used, free) | `system/resource` | |
-| `/system/cpus/cpu[index]` (`ALL` and one entry per core: total, hardware-interrupt) | `system/resource`, `system/resource/cpu` | |
 | `/system/mount-points/mount-point[name]` (flash and mounted disks: size, available, utilized, read-only) | `system/resource`, `disk` | |
 | `/system/ntp` (enabled, servers, stratum and offset of the synchronised server) | `system/ntp/client` | `config/enabled`; `servers/server[address]` create and delete |
 | `/system/dns/servers` | `ip/dns` | `server[address]` create and delete |
@@ -285,6 +284,8 @@ With `METRICS_LISTEN` set, the agent serves Prometheus metrics at `/metrics` on 
 | `mikrotik_gnmi_rest_errors_total` | counter | `target`, `error_class` |
 | `mikrotik_gnmi_rest_request_duration_seconds` | histogram, buckets 0.01 0.025 0.05 0.1 0.25 0.5 1 2.5 5 10 | `target` |
 | `mikrotik_gnmi_rest_in_flight` | gauge | `target` |
+| `mikrotik_gnmi_rest_gate_waits_total` | counter | `target` |
+| `mikrotik_gnmi_rest_gate_wait_seconds_total` | counter | `target` |
 | `mikrotik_gnmi_rpc_requests_total` | counter | `target`, `rpc`, `code` |
 | `mikrotik_gnmi_subscriptions_active` | gauge | `target`, `mode` |
 
@@ -293,6 +294,7 @@ The agent also exports the standard `go_` and `process_` metrics.
 - `rest_requests_total` counts every REST request sent to a device, which is the load the device sees. A call that leaves the queue before it gets a slot sends nothing and is not counted. Its gRPC code shows in `rpc_requests_total`.
 - `rest_errors_total` counts failed requests. `error_class` is `3xx`, `4xx`, `5xx` (the HTTP status class), `timeout`, `canceled`, `connection` or `decode` (the answer was not valid JSON).
 - `rest_request_duration_seconds` measures the HTTP exchange and excludes the wait for a slot. `rest_in_flight` counts the requests that hold a slot, so it never exceeds 2 per target.
+- `rest_gate_waits_total` counts the REST requests that found both slots of the device taken and had to queue. A request that gets a slot at once does not count, and a queued request counts once even if its deadline ends before it gets a slot. `rest_gate_wait_seconds_total` adds the seconds those requests spent queued, up to the moment they got a slot or gave up. `rate(rest_gate_wait_seconds_total) / rate(rest_gate_waits_total)` is the mean wait.
 - `rpc` is the full gRPC method name and `code` the gRPC status code name. `mode` is the Subscribe list mode: `ONCE`, `POLL` or `STREAM`.
 - `resource` is the REST path without its query and without record ids (`*1F` segments), so it names a table, not a record.
 - `target` is the device name from the request. The first 256 distinct names keep their name and later ones are `other`. A request without a target is `none`. User names, passwords and device addresses are never labels.
@@ -368,7 +370,7 @@ Metric names are `gnmi_` followed by the path without list keys, with `/` and `-
 | PoE | `interfaces_interface_ethernet_poe_state_{enabled,power_used}`, `mikrotik_monitoring_poe_port_state_{status,voltage,current}` | `power_used` in watts, `voltage` in volts, `current` in amperes. |
 | LACP | `lacp_interfaces_interface_members_member_state_{synchronization,collecting,distributing,aggregatable}` | Label `member_interface`. |
 | Health | `components_component_state_temperature_instant`, `components_component_fan_state_speed`, `components_component_state_oper_status` (power supplies), `components_component_transceiver_state_{present,fault_condition}` | Only on devices with the sensor. |
-| System | `system_memory_state_{physical,free,used}`, `system_cpus_cpu_state_total_instant`, `..._hardware_interrupt_instant`, `system_state_up_time`, `system_mount_points_mount_point_state_*`, `system_ntp_servers_server_state_{stratum,offset}` | Label `cpu_index` for each core. |
+| System | `system_memory_state_{physical,free,used}`, `system_state_up_time`, `system_mount_points_mount_point_state_*`, `system_ntp_servers_server_state_{stratum,offset}` | |
 | BGP | `network_instances_..._neighbor_state_{session_state,peer_as,last_established,enabled}`, `..._afi_safi_state_prefixes_received`, `mikrotik_monitoring_bgp_sessions_session_state_{messages,bytes}_{sent,received}`, `uptime` | `uptime` is nanoseconds. |
 | Services | `mikrotik_monitoring_dhcp_servers_server_state_leases_{total,bound}`, `mikrotik_monitoring_conntrack_state_{entries,max_entries}`, `access_points_..._client_rf_state_rssi`, `..._rx_phy_rate`, `..._tx_phy_rate`, `..._connection_time` | Wi-Fi labels are `access_point_hostname`, `ssid_name` and `client_mac`. |
 | Containers and certificates | `mikrotik_monitoring_containers_container_state_{running,memory_current,cpu_usage,restart_count}`, `certificates_certificate_state_days_remaining` | |
@@ -383,7 +385,7 @@ The processors in the sample turn string enums into numbers, because the gnmic P
 - Counters are cumulative and reset when RouterOS restarts, so use `rate()` or `increase()`. A base counter reads 0 when RouterOS omits it. Unicast, multicast, broadcast, FCS and the ethernet error counters are absent on chips that do not report them, so do not alert on a missing series.
 - `expiration: 900s` keeps a series for fifteen minutes without a sample, longer than the 300 s container and certificate interval. A device that goes away stops being reported after that.
 #### Monitoring audit
-What the agent exposes for monitoring: interface and ethernet counters, operational and administrative state, negotiated speed and duplex, transceiver presence and fault, PoE power and state, LACP members, temperatures, fans and power supplies, memory, per-core CPU, mounts, NTP state, BGP neighbour state, prefix counts and message counters, DHCP lease counts, connection tracking, Wi-Fi clients, container state and certificate expiry. Link flaps are visible as `interface_transitions` and as ON_CHANGE updates of `oper-status`.
+What the agent exposes for monitoring: interface and ethernet counters, operational and administrative state, negotiated speed and duplex, transceiver presence and fault, PoE power and state, LACP members, temperatures, fans and power supplies, memory, mounts, NTP state, BGP neighbour state, prefix counts and message counters, DHCP lease counts, connection tracking, Wi-Fi clients, container state and certificate expiry. Link flaps are visible as `interface_transitions` and as ON_CHANGE updates of `oper-status`.
 
 What an exporter gets: everything above that is numeric or maps to a number in the sample processors. What it does not get is listed here, with the reason.
 - Firewall rule hit counters: a rule has no stable identity (`.id` or a free-text comment), and OpenConfig has no counters for them.
@@ -399,7 +401,7 @@ Every sample of a leaf is one or more REST calls to the device. The audit log re
 |---|---|---|---|---|---|
 | `counters` (interfaces and ethernet counters, status) | 6 | 3190 ms | 609 ms | 938 ms | 2331 ms |
 | `link` (speed, PoE, LACP) | 5 to 6 | 2040 ms | 397 ms | 636 ms | 1341 ms |
-| `health` (components, memory, CPU, mounts, NTP) | 11 | 4898 ms | 860 ms | 1550 ms | 3929 ms |
+| `health` (components, memory, mounts, NTP) | 11 | 4898 ms | 860 ms | 1550 ms | 3929 ms |
 | `bgp` | 6 | 3334 ms | 322 ms | 461 ms | 1731 ms |
 | `services` (DHCP, conntrack, Wi-Fi) | 5 | 2080 ms | 245 ms | 330 ms | 1737 ms |
 | `slow` (containers, certificates) | 3 | 314 ms | 103 ms | 142 ms | 123 ms |
@@ -407,8 +409,6 @@ Every sample of a leaf is one or more REST calls to the device. The audit log re
 Everything at 10 s is about 36 calls per round, or 216 calls a minute per device. The intervals in the sample file lower this to about 60 calls a minute per device (157 to 165 calls over a 161 s run, including the first sample of each stream).
 
 The agent never has more than 2 REST calls open to one device. The limit covers every request and subscription, and Set and gNOI calls, because they share one queue per device. Calls wait in that queue in arrival order, and a call never passes one that arrived before it. The queue exists only while a device has calls open or waiting.
-
-The CPU read runs alone and first. `GET system/resource` and `GET system/resource/cpu` start only when no other call to that device is open, and nothing else starts until they finish. Within one Get request, these reads finish before the request's other calls start. The reason is that `cpu-load` is an instantaneous reading, and it would otherwise include the agent's own burst of calls.
 
 A request's deadline covers its wait in the queue and the call. A call whose deadline ends while it waits leaves the queue and sends nothing. A request without a deadline gets the 10 s call timeout, which starts when the call gets its slot, so queueing never causes a timeout. A request without a deadline waits until its context ends.
 
@@ -418,7 +418,19 @@ A request's deadline covers its wait in the queue and the call. A call whose dea
 - `slow`: 300 s. Containers and certificates change in minutes or days.
 - Anything below 5 s is refused by the agent.
 
-The device CPU was read with `/system resource get cpu-load` over SSH while the streams ran. These are single instantaneous readings that include the SSH login, so treat them as rough. At the sample intervals, all 16 readings on the four devices were 0 to 16 %. At 10 s with every theme, the readings were 1 to 46 % on three devices and 2 to 73 % on the access point, with the highest right after the streams started.
+#### CPU is not exported
+The agent does not export device CPU. RouterOS `cpu-load` and the per-core `load` in `system/resource/cpu` are short-window readings, so they read the agent's own polling bursts. Two devices were read once a second for 75 s over SSH, with the agent polling throughout. The per-core mean matched `cpu-load` within 1 point in every burst, so per-core load removes none of the distortion.
+
+| Device | Series | Median | p90 | Max | Mean |
+|---|---|---|---|---|---|
+| Router | `cpu-load` | 10 | 25 | 54 | 13.7 |
+| Router | mean of cores | 10 | 25.5 | 54.5 | 13.9 |
+| Switch | `cpu-load` | 4 | 7 | 46 | 5.4 |
+| Switch | mean of cores | 4 | 7.5 | 46 | 5.6 |
+
+Readings of 30 % or more came 6 times on the router and 2 on the switch, about every 15 to 30 s, which is the poll cycle. Between bursts the readings were 5 to 13 % on the router and 2 to 5 % on the switch. A CPU graph built from these values shows the monitoring load, not the device load.
+
+To track the load monitoring puts on a device, use `rest_requests_total` for calls, `rest_request_duration_seconds` for time on the device, `rest_in_flight` for open calls, and `rest_gate_waits_total` with `rest_gate_wait_seconds_total` for calls that queued behind the 2-call limit. See [Agent metrics](#agent-metrics).
 
 ## Verify
 
@@ -504,7 +516,7 @@ gnmic -a gnmi.example.com:9339 -u alice -p '<password>' subscribe --target switc
 
 **Symptom.** The device CPU rises while subscriptions run.
 **Cause.** Every sample is one or more REST calls.
-**Fix.** Use the sample intervals in the sample `gnmic.yaml` and keep each interval at 5 seconds or more. See [REST load and sample intervals](#rest-load-and-sample-intervals).
+**Fix.** Use the sample intervals in the sample `gnmic.yaml` and keep each interval at 5 seconds or more. Check `rest_requests_total` and `rest_gate_waits_total` for the target. See [REST load and sample intervals](#rest-load-and-sample-intervals).
 
 ### The metrics endpoints answer without authentication
 

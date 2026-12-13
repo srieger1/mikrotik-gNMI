@@ -43,7 +43,6 @@ subscriptions:
     paths:
       - /components
       - /system/memory
-      - /system/cpus
       - /system/state/up-time
       - /system/mount-points
       - /system/ntp/servers
