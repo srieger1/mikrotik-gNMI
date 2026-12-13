@@ -27,7 +27,7 @@ The agent resolves target names with the resolver you give the container (`dns=`
 
 - The agent serves gNMI Get, Set and Subscribe and gNOI System (Ping, Traceroute, Time, Reboot) over TLS. Bridge VLANs and spanning tree are read-only.
 - With `METRICS_LISTEN` set, the agent exports eight `mikrotik_gnmi_` metrics. See [Agent metrics](#agent-metrics).
-- With the sample gnmic configuration, a fleet exports about 70 `gnmi_` metric names. See [What /metrics shows](#what-metrics-shows). Device CPU is not exported.
+- With the sample gnmic configuration, a fleet exports about 70 `gnmi_` metric names. See [What /metrics shows](#what-metrics-shows). Device CPU is not exported. Interface descriptions and LLDP neighbours reach Prometheus as info series, and spanning tree state and topology-change counters as numbers.
 - The monitoring figures were measured with gnmic 0.50.0 on RouterOS 7.25.
 
 
@@ -438,6 +438,8 @@ Metric names are `gnmi_` followed by the path without list keys, with `/` and `-
 | System | `system_memory_state_{physical,free,used}` in bytes, `system_state_up_time` in nanoseconds, `system_mount_points_mount_point_state_{size,available,utilized,read_only}` (label `mount_point_name`, sizes in megabytes of 10^6 bytes), `system_ntp_servers_server_state_{stratum,offset}` (label `server_address`, offset in nanoseconds) | `stratum` and `offset` appear only for the server the clock is synchronised to. |
 | BGP | `network_instances_..._neighbor_state_session_state`, `..._afi_safi_state_prefixes_received`, `mikrotik_monitoring_bgp_sessions_session_state_{messages,bytes}_{sent,received}`, `..._session_state_uptime` | `uptime` is nanoseconds and is absent for a session that is not established. The sample subscribes only to `session-state` and `prefixes` under the neighbour, so `peer-as`, `last-established` and `enabled` are not exported. The message and byte families are counters. |
 | Services | `mikrotik_monitoring_dhcp_servers_server_state_leases_{total,bound}` (label `server_name`), `mikrotik_monitoring_conntrack_state_{entries,max_entries}`, `access_points_access_point_ssids_ssid_clients_client_client_rf_state_{rssi,rx_phy_rate,tx_phy_rate}`, `..._client_connection_state_connection_time` | Wi-Fi labels are `access_point_hostname`, `ssid_name` and `client_mac`. `rssi` is in dBm and the phy rates are whole Mbps. `connection_time` is a Unix time in nanoseconds, so `time() - value / 1e9` is the connection age in seconds. |
+| Spanning tree | `stp_rstp_interfaces_interface_state_{role,port_state,cost,port_priority,port_num,designated_cost,forward_transisitions,counters_bpdu_sent,counters_bpdu_received}`, `mikrotik_monitoring_stp_interface_state_{topology_changes,discard_transitions,seconds_since_topology_change}` | Label `interface_name` on both, so the two join on `target` and `interface_name`. `role` is 1 root, 2 designated, 3 alternate, 4 backup. `port_state` is 1 disabled, 2 blocking, 3 learning, 4 forwarding. `topology_changes`, `discard_transitions`, `forward_transisitions` and the BPDU families are counters. Subscription `stp`. |
+| Descriptions and neighbours | `interfaces_interface_state_description_info`, `lldp_interfaces_interface_neighbors_neighbor_state_info` | Info series with the value 1. The text is in labels: `description`, and `neighbor_system_name` and `neighbor_port_id`. See [Strings as info series](#strings-as-info-series). Subscription `info`. |
 | Containers and certificates | `mikrotik_monitoring_containers_container_state_{running,memory_current,cpu_usage,restart_count}` (label `container_name`; memory in bytes, `cpu_usage` in percent), `certificates_certificate_state_days_remaining` (label `certificate_name`) | `days_remaining` is negative once the certificate has expired. |
 
 A family is a counter or a gauge by meaning only. gnmic writes every `gnmi_` family as `untyped`, so Prometheus metadata does not say which. Counters are the `counters_*` families, `interface_transitions`, the BGP message and byte families and `restart_count`. Use `rate()` or `increase()` on those and nothing else. A rate window should be at least four times the sample interval of the subscription. Each series carries `subscription_name`, which tells you the interval.
@@ -445,17 +447,48 @@ A family is a counter or a gauge by meaning only. gnmic writes every `gnmi_` fam
 | `subscription_name` | Interval |
 |---|---|
 | `counters`, `link`, `bgp` | 30 s |
-| `health`, `services` | 60 s |
-| `slow` | 300 s |
+| `health`, `services`, `stp` | 60 s |
+| `slow`, `info` | 300 s |
 
 Prometheus scrapes gnmic every 30 s in the example below, so an interval shorter than that gains nothing.
 
-The processors in the sample turn string enums into numbers, because the gnmic Prometheus output drops string values. The mapping is `oper-status` 1 up, 2 down, 3 testing, 4 unknown, 5 dormant, 6 not present, 7 lower layer down (the SNMP `ifOperStatus` numbers); `admin-status` 1 up, 2 down, 3 testing; BGP `session-state` 1 idle, 2 connect, 3 active, 4 opensent, 5 openconfirm, 6 established; `negotiated-duplex-mode` 1 full, 0 half; LACP `synchronization` 1 in sync, 0 out of sync; transceiver `present` 1 or 0; power supply `oper-status` 1 active, 0 inactive; PoE `status` 1 powered on, 2 waiting for load, 3 disabled, 4 overload, 5 short circuit. A value not in a table stays a string and is dropped. `negotiated-port-speed` is converted to Mbps.
+The processors in the sample turn string enums into numbers, because the gnmic Prometheus output drops string values. The mapping is `oper-status` 1 up, 2 down, 3 testing, 4 unknown, 5 dormant, 6 not present, 7 lower layer down (the SNMP `ifOperStatus` numbers); `admin-status` 1 up, 2 down, 3 testing; BGP `session-state` 1 idle, 2 connect, 3 active, 4 opensent, 5 openconfirm, 6 established; `negotiated-duplex-mode` 1 full, 0 half; LACP `synchronization` 1 in sync, 0 out of sync; transceiver `present` 1 or 0; power supply `oper-status` 1 active, 0 inactive; PoE `status` 1 powered on, 2 waiting for load, 3 disabled, 4 overload, 5 short circuit; spanning tree `role` 1 root, 2 designated, 3 alternate, 4 backup; spanning tree `port-state` 1 disabled, 2 blocking, 3 learning, 4 forwarding. A value not in a table stays a string and is dropped. `negotiated-port-speed` is converted to Mbps.
+#### Strings as info series
+The sample turns three strings into labels of info series, which have the value 1, the Prometheus convention for text. The `strings-to-info` processor does it, and only for events of the `info` subscription, which holds nothing else. Counter and status events never carry a description or a neighbour label, so a changed description does not create new counter series.
+
+| Metric (after `gnmi_`) | Labels besides `target`, `interface_name` | Source |
+|---|---|---|
+| `interfaces_interface_state_description_info` | `description` | `/interfaces/interface/state/description`, the RouterOS `comment`. An empty description gives no series. |
+| `lldp_interfaces_interface_neighbors_neighbor_state_info` | `neighbor_id`, `neighbor_system_name`, `neighbor_port_id` | `/lldp/interfaces/interface/neighbors/neighbor/state`, one series per neighbour. |
+
+`target` is the device that saw the neighbour and `interface_name` is its local port, so a series reads "device `target`, port `interface_name`, sees `neighbor_system_name` on its port `neighbor_port_id`". `neighbor_id` is the neighbour's MAC address. RouterOS lists neighbours found by MNDP and CDP too, so the series are not limited to LLDP. A neighbour that RouterOS has not seen for 15 minutes disappears with `expiration: 900s`.
+
+To put a description on a series, join on the labels:
+
+```promql
+rate(gnmi_interfaces_interface_state_counters_in_octets[5m])
+  * on (target, interface_name) group_left (description)
+    gnmi_interfaces_interface_state_description_info
+```
+
+```promql
+gnmi_lldp_interfaces_interface_neighbors_neighbor_state_info{target="switch1"}
+```
+
+The join drops ports without a description. When every port must stay in a table, run the queries separately and combine them with the Grafana `merge` transformation.
+
+The processor merges the leaves of one neighbour itself, because gnmic emits one event for each leaf and its `event-merge` processor merges by timestamp alone, which would join different neighbours. A new string needs a new case in the processor. The event below shows the result for one neighbour after `strings-to-info`:
+
+```json
+{"name": "info", "tags": {"interface_name": "ether1", "neighbor_id": "00:00:5E:00:53:99", "neighbor_port_id": "sfp1", "neighbor_system_name": "switch2", "target": "switch1"},
+ "values": {"/lldp/interfaces/interface/neighbors/neighbor/state/info": 1}}
+```
+
 #### Encoding and what gnmic drops
 - Both `proto` and `json_ietf` gave the same 73 metric names and 2618 series with the sample processors, on all four devices. JSON_IETF sends `uint64`, `int64` and `decimal64` as strings and gnmic converts numeric strings to floats, so counters stay numeric. The sample uses `proto`, which needs no conversion and carries identities without a module prefix. With `json_ietf` an identity such as `openconfig-if-ethernet:SPEED_10GB` carries its module, which the processor strips.
 - Without the processors, both encodings drop every enum, identity and other string, and keep numbers and booleans (as 1 and 0).
 - Leaf-lists are dropped. The Wi-Fi `ipv4-address` and the certificate `subject-alt-names` do not appear.
-- Strings such as descriptions, vendor names and MAC addresses are not exported. `strings-as-labels` is off, because a label that changes creates a new series.
+- Other strings, such as vendor names and MAC addresses, are not exported. Interface descriptions and LLDP neighbour names are exported as info series, see below. `strings-as-labels` is off, because it would put every string of every event into labels, and a label that changes creates a new series.
 - Prometheus values are 64-bit floats, so a counter above 2^53 loses its last bits.
 - Counters are cumulative and reset when RouterOS restarts, so use `rate()` or `increase()`. A base counter reads 0 when RouterOS omits it. Unicast, multicast, broadcast, FCS and the ethernet error counters are absent on chips that do not report them, so do not alert on a missing series.
 - `expiration: 900s` keeps a series for fifteen minutes without a sample, longer than the 300 s container and certificate interval. A device that goes away stops being reported after that.
@@ -480,6 +513,8 @@ Every sample of a leaf is one or more REST calls to the device. The audit log re
 | `bgp` | 6 | 3334 ms | 322 ms | 461 ms | 1731 ms |
 | `services` (DHCP, conntrack, Wi-Fi) | 5 | 2080 ms | 245 ms | 330 ms | 1737 ms |
 | `slow` (containers, certificates) | 3 | 314 ms | 103 ms | 142 ms | 123 ms |
+| `stp` (port role and state, topology changes) | 3 (`interface/bridge`, `interface/bridge/port`, one port `monitor`) | not measured | not measured | not measured | not measured |
+| `info` (descriptions, LLDP neighbours) | 2 (`interface`, `ip/neighbor`) | not measured | not measured | not measured | not measured |
 
 Everything at 10 s is about 36 calls per round, or 216 calls a minute per device. The intervals in the sample file lower this to about 60 calls a minute per device (157 to 165 calls over a 161 s run, including the first sample of each stream).
 
@@ -490,7 +525,9 @@ A request's deadline covers its wait in the queue and the call. A call whose dea
 - `counters`: 30 s. Counter data is a rate, and 82 interfaces on the router cost 3.2 s of call time per sample.
 - `link` and `bgp`: 30 s. Monitor answers are reused for 30 s anyway.
 - `health` and `services`: 60 s. Temperatures, memory and lease counts change slowly.
+- `stp`: 60 s. A storm lasts minutes, and the port `monitor` costs more than a read.
 - `slow`: 300 s. Containers and certificates change in minutes or days.
+- `info`: 300 s. Descriptions and neighbours change rarely.
 - Anything below 5 s is refused by the agent.
 
 #### CPU is not exported
@@ -538,8 +575,8 @@ gnmic -a gnmi.example.com:9339 -u alice -p '<password>' subscribe --target switc
 ### A subscription ends with `NotFound`
 
 **Symptom.** Some series of a gnmic subscription stop, while others in the same subscription keep arriving. `gnmic_subscribe_number_of_failed_subscribe_request_messages_total` and `mikrotik_gnmi_rpc_requests_total{code="NotFound",rpc="/gnmi.gNMI/Subscribe"}` keep rising. Typical case: after the agent dropped `/system/cpus`, a `health` subscription that still lists it lost `system_state_up_time`, the mount point families and the NTP families, which sit after it in the path list, and kept only `/components` and `/system/memory`.
-**Cause.** A subscribed path that the agent no longer serves ends the Subscribe stream with `NotFound`, and gnmic reconnects and repeats. The case above was seen on a live fleet. The missing series were the ones listed after the dead path, which fits a stream that ends at that path.
-**Fix.** Remove the path from the gnmic configuration and compare the running configuration (`GET /api/v1/config/subscriptions` on the api-server) with `examples/gnmic/gnmic.yaml`. Series gnmic has already exported stay in Prometheus for 15 minutes (`expiration: 900s`) and then disappear.
+**Cause.** The agent samples the paths of a stream one after another, in the order given, and ends the stream with the first error. A path it does not serve returns `NotFound`, so the paths after it never arrive, and gnmic reconnects and repeats. The case above was reproduced on a live fleet and in a test: a stream of `/system/memory`, `/system/cpus` and `/system/state/up-time` delivers the memory update, then ends with `path /system/cpus is not supported`, and no up-time update follows. The running gnmic still listed `/system/cpus` because the configuration that removed it had not been deployed.
+**Fix.** Remove the path from the gnmic configuration and deploy it. Compare the running configuration (`GET /api/v1/config/subscriptions` on the api-server) with `examples/gnmic/gnmic.yaml`. Series gnmic has already exported stay in Prometheus for 15 minutes (`expiration: 900s`) and then disappear.
 
 ### A mistyped target gives `PermissionDenied`
 
@@ -585,9 +622,9 @@ gnmic -a gnmi.example.com:9339 -u alice -p '<password>' subscribe --target switc
 
 ### Prometheus shows no series for a string or a leaf-list
 
-**Symptom.** Descriptions, MAC addresses, Wi-Fi `ipv4-address` and `subject-alt-names` are not in `/metrics`.
-**Cause.** The gnmic Prometheus output drops strings and leaf-lists. The sample processors turn the listed enums into numbers.
-**Fix.** Add a processor for the enum, or read the value with a Get. See [Encoding and what gnmic drops](#encoding-and-what-gnmic-drops).
+**Symptom.** Vendor names, MAC addresses, Wi-Fi `ipv4-address` and `subject-alt-names` are not in `/metrics`.
+**Cause.** The gnmic Prometheus output drops strings and leaf-lists. The sample processors turn the listed enums into numbers, and `strings-to-info` turns interface descriptions and LLDP neighbour names into info series.
+**Fix.** Add a processor for the enum, extend `strings-to-info` for a string that must reach Prometheus, or read the value with a Get. See [Encoding and what gnmic drops](#encoding-and-what-gnmic-drops).
 
 ### Alerts fire on a missing counter
 

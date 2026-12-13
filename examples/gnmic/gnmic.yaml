@@ -46,6 +46,22 @@ subscriptions:
       - /system/state/up-time
       - /system/mount-points
       - /system/ntp/servers
+  stp:
+    set-target: true
+    mode: stream
+    stream-mode: sample
+    sample-interval: 60s
+    paths:
+      - /stp/rstp/interfaces/interface/state
+      - /mikrotik-monitoring/stp
+  info:
+    set-target: true
+    mode: stream
+    stream-mode: sample
+    sample-interval: 300s
+    paths:
+      - /interfaces/interface/state/description
+      - /lldp/interfaces/interface/neighbors/neighbor/state
   bgp:
     set-target: true
     mode: stream
@@ -82,6 +98,7 @@ outputs:
     metric-prefix: gnmi
     event-processors:
       - enums-to-numbers
+      - strings-to-info
       - drop-indexes
 
 processors:
@@ -89,6 +106,40 @@ processors:
     event-delete:
       value-names:
         - "/index$"
+  strings-to-info:
+    event-starlark:
+      source: |
+        desc = "/interfaces/interface/state/description"
+        nbr = "/lldp/interfaces/interface/neighbors/neighbor/state/"
+        def neighbor_key(e):
+          return e.tags.get("interface_name", "") + "|" + e.tags.get("neighbor_id", "")
+        def apply(*events):
+          names, ports = {}, {}
+          for e in events:
+            if nbr + "system-name" in e.values:
+              names[neighbor_key(e)] = e.values[nbr + "system-name"]
+            if nbr + "port-id" in e.values:
+              ports[neighbor_key(e)] = e.values[nbr + "port-id"]
+          out, seen = [], {}
+          for e in events:
+            if desc in e.values:
+              text = e.values.pop(desc)
+              if not text:
+                continue
+              e.tags["description"] = text
+              e.values[desc + "-info"] = 1
+            elif len([k for k in e.values if k.startswith(nbr)]) > 0:
+              key = neighbor_key(e)
+              if key in seen:
+                continue
+              seen[key] = True
+              e.tags["neighbor_system_name"] = names.get(key, "")
+              e.tags["neighbor_port_id"] = ports.get(key, "")
+              for k in list(e.values.keys()):
+                e.values.pop(k)
+              e.values[nbr + "info"] = 1
+            out.append(e)
+          return out
   enums-to-numbers:
     event-starlark:
       source: |
@@ -100,6 +151,8 @@ processors:
           "/lacp/interfaces/interface/members/member/state/synchronization": {"IN_SYNC": 1, "OUT_SYNC": 0},
           "/components/component/transceiver/state/present": {"PRESENT": 1, "NOT_PRESENT": 0},
           "/components/component/state/oper-status": {"ACTIVE": 1, "INACTIVE": 0},
+          "/stp/rstp/interfaces/interface/state/role": {"ROOT": 1, "DESIGNATED": 2, "ALTERNATE": 3, "BACKUP": 4},
+          "/stp/rstp/interfaces/interface/state/port-state": {"DISABLED": 1, "BLOCKING": 2, "LEARNING": 3, "FORWARDING": 4},
           "/mikrotik-monitoring/poe/port/state/status": {"powered-on": 1, "waiting-for-load": 2, "disabled": 3, "overload": 4, "short-circuit": 5},
         }
         mbps = {"MB": 1, "GB": 1000}
