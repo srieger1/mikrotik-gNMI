@@ -9,7 +9,7 @@ import (
 var (
 	ethMonitorFields = []string{
 		"rate", "full-duplex", "status",
-		"sfp-module-present", "sfp-vendor-name", "sfp-vendor-part-number", "sfp-vendor-revision", "sfp-tx-fault",
+		"sfp-module-present", "sfp-vendor-name", "sfp-vendor-part-number", "sfp-tx-fault",
 		"sfp-temperature", "sfp-supply-voltage", "sfp-tx-bias-current", "sfp-tx-power", "sfp-rx-power",
 	}
 	number = regexp.MustCompile(`^(-?\d+(?:\.\d+)?)([A-Za-z]*)$`)
@@ -133,7 +133,6 @@ func (m *Model) addEthMonitor() {
 		return "NOT_PRESENT", ok
 	})
 	m.add(x+"vendor", tTransceiver, keys, String, str("sfp-vendor-name"))
-	m.add(x+"vendor-rev", tTransceiver, keys, String, str("sfp-vendor-revision"))
 	m.add(x+"fault-condition", tTransceiver, keys, Bool, boolField("sfp-tx-fault"))
 	m.add(x+"supply-voltage/instant", tTransceiver, keys, Decimal, measured("sfp-supply-voltage", map[string]float64{"": 1, "V": 1}))
 	m.add(x+"laser-bias-current/instant", tTransceiver, keys, Decimal, measured("sfp-tx-bias-current", map[string]float64{"": 1, "mA": 1}))
