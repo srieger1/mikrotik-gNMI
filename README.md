@@ -4,7 +4,26 @@ A gNMI server for RouterOS. One agent runs in a [RouterOS container](https://hel
 
 It covers the parts of OpenConfig that map directly onto RouterOS. Anything that needs a complicated translation between the two (firewall, for example) is left out for now. Bridge VLANs and spanning tree are read-only.
 
-## What it exposes
+## Requirements
+
+Each device needs `www-ssl` enabled with a certificate that names the device, and a user for each person who calls the agent.
+
+- The user's group needs the `read`, `rest-api` and **`api`** policies, plus `write` to use Set, `test` for gNOI Ping and Traceroute, and `reboot` for gNOI Reboot. A REST login also opens an internal API session. Without `api` the device answers `500 not allowed (9)`. A session that already exists keeps working for the inactivity timeout, so a missing `api` policy can look intermittent.
+- `api` also lets that user log in to the binary API on port 8728. Restrict the user with `address=`, and restrict the `api` service with its own `address` list.
+- A singleton resource such as `system/identity` cannot be changed with `PATCH`, which needs an item id and returns `400 missing or invalid resource identifier`. The client calls `POST system/identity/set` instead.
+- RouterOS reports a missing policy as HTTP 500, not 403.
+
+### Network placement
+
+Run the agent where it can reach the management network and where only management hosts can reach it. A RouterOS container sits on its own veth, so allow the veth in the firewall to the management subnet and nothing more. The agent sees every caller's password in memory, so keep it off untrusted networks.
+
+### DNS
+
+The agent resolves target names with the resolver you give the container (`dns=` in RouterOS). That resolver must know your device names. A wildcard DNS record makes every typo resolve to some address; the allow list then refuses it with `PermissionDenied` instead of `NotFound`.
+
+## Reference
+
+### What it exposes
 
 Read-only unless the last column says otherwise.
 
@@ -45,9 +64,9 @@ Read-only unless the last column says otherwise.
 
 A resource the device does not have, such as a package that is not installed, reads as empty. A root Get still answers.
 
-## RPCs
+### RPCs
 
-### gNMI
+#### gNMI
 
 - **Capabilities**, which needs no credentials.
 - **Get**, with any path in the table, a parent container, or `/` for everything. List keys filter (`interface[name=ether1]`), and a missing key or `*` selects every entry. `type` CONFIG or STATE limits the result to `config` or `state` leaves. The agent fetches the REST resources a Get needs in parallel, six at a time.
@@ -59,7 +78,7 @@ A resource the device does not have, such as a package that is not installed, re
   - Changes that could cut the agent off from the device are refused; see [Safety guards](#safety-guards).
 - **Subscribe**, in ONCE, POLL and STREAM mode. STREAM supports SAMPLE, TARGET_DEFINED (which samples) and ON_CHANGE. Each sample is a set of REST calls, so `sample_interval` and `heartbeat_interval` must be at least 5 seconds. The default `sample_interval` is 10 seconds.
   - **ON_CHANGE is sampled, not pushed.** RouterOS REST cannot push changes, so the agent samples the subscribed paths every `GNMI_ONCHANGE_INTERVAL` (default 10 seconds) and compares each leaf with the last value it sent. It sends all current values first, then `sync_response`, then only leaves whose value changed, and a `delete` for each path that was present and is gone. A change that reverts between two samples is not seen. Counters and uptime-like leaves change on every sample, so subscribe to state leaves such as `oper-status` rather than `counters`. `sample_interval` is ignored for ON_CHANGE. ON_CHANGE in a ONCE or POLL subscription is refused with `InvalidArgument`.
-  - **A keyed path that matches nothing is an empty set** in an ON_CHANGE or `suppress_redundant` subscription. The stream stays open, and the entry is sent as an update when it appears. A SAMPLE subscription without `suppress_redundant` ends the stream with `NotFound`, as before.
+  - **A keyed path that matches nothing is an empty set** in an ON_CHANGE or `suppress_redundant` subscription. The stream stays open, and the entry is sent as an update when it appears. A SAMPLE subscription without `suppress_redundant` ends the stream with `NotFound`.
   - **`suppress_redundant`** makes a SAMPLE or TARGET_DEFINED subscription behave the same way: unchanged leaves are not resent.
   - **`heartbeat_interval`**, when set, resends every current value of that subscription at that period even if nothing changed.
   - **`updates_only`** skips the initial values. The agent still takes a first sample so that later changes are detected.
@@ -69,7 +88,7 @@ Encodings: JSON_IETF, JSON and PROTO. JSON_IETF follows RFC 7951: 64-bit integer
 
 To set a leaf-list with gnmic, use `--update 'path:::json:::["a","b"]'`. gnmic's `--update-value` flag splits its argument on commas and drops the brackets.
 
-### gNOI System
+#### gNOI System
 
 gNOI requests carry no target, so the device goes in the gRPC metadata key `target`, next to `username` and `password`. The same domain, allow list and credential rules apply as for gNMI. gnoic cannot set extra metadata; [grpcurl](https://github.com/fullstorydev/grpcurl) can:
 
@@ -88,7 +107,7 @@ grpcurl -import-path <dir with github.com/openconfig/gnoi> -proto github.com/ope
 
 Every other System RPC returns `Unimplemented`.
 
-### How values are mapped
+#### How values are mapped
 
 - RouterOS has no subinterfaces in the OpenConfig sense. Every address and neighbour is reported on `subinterface[index=0]` of the interface it is configured on, including VLAN interfaces.
 - `type` maps the RouterOS interface type to an `iana-if-type` identity (`ether` is `ethernetCsmacd`, `vlan` is `l2vlan`, `wifi` and `cap` are `ieee80211`, `bond` is `ieee8023adLag`). Unknown types are `other`; see [Interface types](#interface-types).
@@ -113,7 +132,7 @@ Every other System RPC returns `Unimplemented`.
 
 - Addresses RouterOS assigned itself (`dynamic`, for example from DHCP) are reported under `state` only. They have no `config/ip` or `config/prefix-length`, because they are not configuration.
 
-### Safety guards
+#### Safety guards
 
 The agent manages the device over the network, so some changes would cut it off. The model asks the device client for the protected addresses once per Set, and only when a guarded change is planned:
 
@@ -130,17 +149,17 @@ NTP and DNS server lists have no guard: the agent uses neither the device's reso
 
 Dynamic addresses cannot be changed or deleted. Only VLAN interfaces can be deleted; deleting any other type is refused.
 
-### Server lists
+#### Server lists
 
 `/system/ntp/servers/server[address]` and `/system/dns/servers/server[address]` edit the comma list `servers` of `system/ntp/client` and `ip/dns`. Setting `config/address` adds the address at the end if it is not already there. Deleting the entry removes it, and deleting one that is not there succeeds. Several edits in one request go out as one `set` call. NTP accepts an IP address or a host name; DNS accepts only IP addresses. A DNS server in `dynamic-servers` (learned, for example, from DHCP) is listed but cannot be deleted. `dynamic-servers` is never written.
 
-### Address and VLAN interface writes
+#### Address and VLAN interface writes
 
 Addresses are only on `subinterface[index=0]`, and the interface must exist. A new address needs both `config/ip` and `config/prefix-length`. Setting a different `prefix-length` on an existing static address changes it in place.
 
 A RouterOS VLAN interface is a top-level `interface` of type `l2vlan`, with its VLAN ID and parent under `routed-vlan`. This keeps one RouterOS object at one path; the OpenConfig shape of a tagged subinterface on the parent would need an invented name and would show the same object twice. A new VLAN interface needs all four leaves (`config/name`, `config/type` set to `l2vlan`, `routed-vlan/config/vlan` from 1 to 4094, `routed-vlan/config/parent-interface` naming an existing interface). An existing VLAN interface keeps its VLAN ID and parent: setting other values is refused, so delete it and create it again. `description`, `enabled` and `mtu` of a new VLAN interface are set in a later request. Addresses on a VLAN interface created in the same request are allowed.
 
-### Static route writes
+#### Static route writes
 
 RouterOS numbers routes itself, and OpenConfig keys a next hop by an index the client chooses. The agent stores the index in the route's comment as a leading marker, `[nh=<index>]`, followed by the description if there is one. The comment is the only free-form field on a route, and it survives export and backup. On read, a comment that starts with the marker gives the index and the rest is the description; any other comment is the description and the index is the RouterOS id without `*`. A marker anywhere else in a comment is not read.
 
@@ -152,20 +171,20 @@ RouterOS numbers routes itself, and OpenConfig keys a next hop by an index the c
 - Deleting `next-hop[index]` removes that route. Deleting `static[prefix]` removes every static route of that prefix in the table.
 - Only static routes that are not dynamic are read or changed.
 
-### Link flaps
+#### Link flaps
 
 - `state/last-change` is the later of RouterOS `last-link-up-time` and `last-link-down-time`, in nanoseconds since the Unix epoch. RouterOS prints these in the device's local time, so the agent applies `gmt-offset` from `system/clock`. The leaf is left out when the interface has neither time or the device has no clock row.
 - `state/counters/interface-transitions` counts changes to or from UP, so a flap from UP to DOWN and back counts 2 (this is the `openconfig-interfaces` definition). RouterOS has only `link-downs`, which counts the DOWN half. The agent reports `2 * link-downs`, plus 1 while the interface is running and not disabled. Every down follows an up, and the up still in effect has no down yet. This is derived, not read from the device, and it assumes the first up after boot counts as a change. The counter resets at reboot, as RouterOS does. `carrier-transitions` and `link-transitions` are not provided.
 
-### Interface types
+#### Interface types
 
-Mapped, beyond the types in the list above: `veth`, `vrrp` and `vxlan` are `propVirtual`, `lte` is `wwanPP`, `ovpn`, `l2tp`, `sstp` and `pptp` (`-in` and `-out`) are `ppp`, and `gre`, `gre6`, `ipip`, `eoip` and `wireguard` are `tunnel`. These types stay `other` because `iana-if-type` has no clearly fitting identity or they are untested: every RouterOS type not named in this section, for example `vpls`, `6to4`, `mesh`, `pwr-line`, `traffic-gen`. On the tested devices (a router, a switch with bonds, an access point) every interface has a mapped type and none reads `other`. Before this mapping, `bond` (the type name RouterOS 7 uses), `cap` and `veth` read `other`.
+Mapped, beyond the types in the list above: `veth`, `vrrp` and `vxlan` are `propVirtual`, `lte` is `wwanPP`, `ovpn`, `l2tp`, `sstp` and `pptp` (`-in` and `-out`) are `ppp`, and `gre`, `gre6`, `ipip`, `eoip` and `wireguard` are `tunnel`. These types stay `other` because `iana-if-type` has no clearly fitting identity or they are untested: every RouterOS type not named in this section, for example `vpls`, `6to4`, `mesh`, `pwr-line`, `traffic-gen`. On the tested devices (a router, a switch with bonds, an access point) every interface has a mapped type and none reads `other`.
 
-### BGP address families
+#### BGP address families
 
 A session's address family is what both ends announce (`local.afi` and `remote.afi`). If exactly `ip` is common, the neighbour has an `IPV4_UNICAST` entry. If exactly `ipv6` is common, it has `IPV6_UNICAST`. In every other case the neighbour has no `afi-safi` entry and no `prefixes/received`: both families on one session, `vpnv4`, `l2vpn`, and a session that announces nothing. RouterOS has one `prefix-count` per session, so it cannot be split per family, and a wrong family is worse than none. An idle neighbour (configured, no session) has none either.
 
-### Certificate inventory
+#### Certificate inventory
 
 `/certificates` is not an OpenConfig model, because OpenConfig has no certificate inventory, and gNSI certz is for rotation, not listing. It is a small custom tree with one list, `certificate[name]`, and `state` leaves only. `Capabilities` lists it as `mikrotik-certificate-inventory`, organization `mikrotik-gNMI`, so a client can tell it apart.
 
@@ -175,7 +194,7 @@ A session's address family is what both ends announce (`local.afi` and `remote.a
 - `ca` is true when RouterOS sets `authority`, or when the key usage has `key-cert-sign`. RouterOS leaves `authority` false on imported intermediate certificates.
 - `key-size` is a string, because RouterOS gives a curve name such as `secp384r1` for EC keys. `subject-alt-names` keeps RouterOS's `DNS:` and `IP:` prefixes.
 
-### Monitoring leaves
+#### Monitoring leaves
 `/mikrotik-monitoring` is a custom tree like `/certificates`, with state leaves only. `Capabilities` lists it as `mikrotik-monitoring`, organization `mikrotik-gNMI`. OpenConfig has no leaf for these values.
 - Negotiated speed, transceiver, PoE, LACP and Wi-Fi client leaves come from the `monitor` commands and the registration table, which RouterOS only answers per record. One request costs one extra REST call for each of these resources, and the monitor answers are cached for `GNMI_MONITOR_TTL`.
 - Transceiver components are named after the port and exist only on ports with an SFP cage. The DDM leaves (temperature, supply-voltage, laser-bias-current, output-power, input-power) appear only when the module reports diagnostics. They are mapped from the RouterOS field names `sfp-temperature`, `sfp-supply-voltage`, `sfp-tx-bias-current`, `sfp-tx-power` and `sfp-rx-power` and are not verified on hardware: the modules tested are passive copper cables. Serial numbers and the module EEPROM are never read.
@@ -187,13 +206,13 @@ A session's address family is what both ends announce (`local.afi` and `remote.a
 - Wi-Fi client `hostname` is the identity of the device that was asked. On a CAPsMAN manager, the table covers every managed access point, so the client is listed under the manager. Per-client byte counters are not exposed, because the direction order of RouterOS's `bytes` field is not documented. `rx-phy-rate` and `tx-phy-rate` are whole Mbps, rounded down. `rssi` is an `int8`, but JSON_IETF sends it as a string, like every `int64` leaf.
 - LACP `synchronization` is `IN_SYNC` for a member in the bond's active ports and `OUT_SYNC` otherwise. `aggregatable`, `collecting` and `distributing` follow it. The partner id and key are not exposed.
 
-### Bridge VLANs
+#### Bridge VLANs
 Read-only. Each RouterOS bridge is a network instance of type `L2VSI`, named after the bridge. A bridge named `default`, or named like a VRF, is left out so the VRF or the default instance keeps the name.
 - A bridge with `vlan-filtering=no` is listed with its ports under `interfaces/interface`, but has no `vlans` list and its ports have no `switched-vlan` leaves, because RouterOS ignores VLAN tags there. The default instance has no VLAN table.
 - On a filtering bridge, `vlans/vlan[vlan-id]` has one entry per id in the `vlan-ids` of the enabled `interface/bridge/vlan` rows (`20-25,30` is expanded to single ids; ids outside 1 to 4094 are dropped). `state/status` is always `ACTIVE`. `members/member[interface]` lists every port named in `tagged`, `untagged`, `current-tagged` or `current-untagged`, including dynamic (MVRP) membership and the bridge itself when it is named. A disabled VLAN row is ignored.
 - The YANG list `members/member` has no key. A gNMI path needs one to tell entries apart, so the agent adds `interface` as a key: `member[interface=ether2]/state/interface`. The YANG shows `member/state/interface`, without the `interface-ref` container some other implementations use.
 - `switched-vlan/state` is listed for Ethernet ports (`ethernet/`) and bonds (`aggregation/`) that belong to a filtering bridge. Other port types (wifi, veth) have no such container in OpenConfig and are not listed. A port is in TRUNK mode when it is tagged in at least one VLAN or has `frame-types=admit-only-vlan-tagged`, otherwise ACCESS. TRUNK: `trunk-vlans` holds the tagged ids as `N` or `N..M` strings (the YANG type is a union of an id and a range, and the agent always sends strings), and `native-vlan` is the `pvid` when the port is untagged in that VLAN or its `frame-types` admit untagged frames. ACCESS: `access-vlan` is the `pvid`.
-### Spanning tree
+#### Spanning tree
 Read-only, from RouterOS RSTP. OpenConfig has one tree for the device, so it is a summary of all bridges.
 - `/stp/global/state/enabled-protocol` has `RSTP` if an enabled bridge has `protocol-mode=rstp`, and `MSTP` for `mstp`. Disabled bridges are ignored. Legacy `stp` and `none` are not listed.
 - `/stp/rstp/interfaces/interface[name]/state` has one entry per port of an enabled RSTP bridge (the name is the interface, which is unique across bridges): `name`, `cost` (the in-use `actual-path-cost`), `port-priority`, `port-num`, `role`, `port-state`, `designated-cost`, `designated-bridge-priority` and `-address`, `designated-port-priority` and `-num`, `forward-transisitions` (spelled as in the YANG), and `counters/bpdu-sent` and `bpdu-received`. Ports of `mstp` and `none` bridges are not listed. `role` is ROOT, DESIGNATED, ALTERNATE or BACKUP and is left out for a port that has no role (disabled or inactive). `port-state` is DISABLED for a disabled or inactive port, otherwise FORWARDING, LEARNING or BLOCKING from the `forwarding` and `learning` flags. The YANG has no `edge-port`, `link-type` or per-port topology-change leaves, so those are not provided.
@@ -201,7 +220,7 @@ Read-only, from RouterOS RSTP. OpenConfig has one tree for the device, so it is 
 - The port list of RouterOS already carries the monitor state, so port role and state are read live. Only the bridge-level root data needs `interface/bridge/monitor`. The monitor is a POST that costs the device more than a read, so the agent keeps its answer for `GNMI_MONITOR_TTL` (default 30 seconds) per device and caller. The caller's user name and a hash of the password are part of the key, so one user's answer never goes to another, and identical requests at the same moment share one call. With this, `/stp/rstp/state` can lag the device by up to 30 seconds. Set `GNMI_MONITOR_TTL=0` to turn the cache off.
 To expose another leaf, add it in `internal/model`. Each leaf names its table, how its list keys come from a row, how its value is read, and for a writable leaf how a new value turns into RouterOS changes.
 
-## How a request is handled
+### How a request is handled
 
 1. The client sends the device name in the request prefix (`Prefix.Target`), for example `switch1`.
 2. The agent appends `TARGET_DOMAIN`, giving `switch1.example.com`, and resolves it.
@@ -223,16 +242,7 @@ A target is a single host name: letters, digits and hyphens. A name with a dot, 
 
 Capabilities needs no credentials, because it does not contact a device.
 
-## RouterOS requirements
-
-Each device needs `www-ssl` enabled with a certificate that names the device, and a user for each person who calls the agent.
-
-- The user's group needs the `read`, `rest-api` and **`api`** policies, plus `write` to use Set, `test` for gNOI Ping and Traceroute, and `reboot` for gNOI Reboot. A REST login also opens an internal API session. Without `api` the device answers `500 not allowed (9)`. A session that already exists keeps working for the inactivity timeout, so a missing `api` policy can look intermittent.
-- `api` also lets that user log in to the binary API on port 8728. Restrict the user with `address=`, and restrict the `api` service with its own `address` list.
-- A singleton resource such as `system/identity` cannot be changed with `PATCH`, which needs an item id and returns `400 missing or invalid resource identifier`. The client calls `POST system/identity/set` instead.
-- RouterOS reports a missing policy as HTTP 500, not 403.
-
-## Configuration
+### Environment variables
 
 All settings are environment variables.
 
@@ -249,7 +259,8 @@ All settings are environment variables.
 | `TLS_CERT`, `TLS_KEY` | no | PEM files for the gNMI server, or patterns with `*` such as `/le/fullchain*.pem`. Defaults `/certs/tls.crt` and `/certs/tls.key`. |
 | `TLS_RELOAD_SECONDS` | no | How often to look for a newer certificate. Default `60`. |
 
-## Audit log
+### Audit log
+
 The agent writes one line to standard output for every gNMI and gNOI call when it finishes, in `log/slog` text form:
 
 ```
@@ -264,80 +275,7 @@ time=... level=INFO msg=request user=alice peer=203.0.113.5:51234 target=switch1
 - Failed attempts are logged too, including calls with missing credentials. A call that is refused by the allow list or rejected by the device shows its `code`.
 - The log goes to standard output only. Collect it with the container's log driver or the RouterOS container `logging=yes`.
 
-## Monitoring with Prometheus
-Prometheus does not speak gNMI. [gnmic](https://gnmic.openconfig.net) subscribes to the agent and serves the values on `/metrics`. The sample `examples/gnmic/gnmic.yaml` does this for counters, link state, health, BGP, DHCP, Wi-Fi clients, containers and certificates. The results below come from gnmic 0.50.0 (commit `674204e7`) against a router, a PoE switch, a small access point and a 2.5G switch on RouterOS 7.25.
-```sh
-docker run --rm -p 9804:9804 -v "$PWD/examples/gnmic:/c" -v "$PWD/ca.pem:/etc/gnmic/ca.pem" \
-    -e GNMIC_USERNAME -e GNMIC_PASSWORD ghcr.io/openconfig/gnmic:latest --config /c/gnmic.yaml subscribe
-```
-Edit the sample first: `targets` holds one entry per device. The key is the device name that the agent receives as `Prefix.Target` (`set-target: true`), and `address` is the agent. `GNMIC_USERNAME` and `GNMIC_PASSWORD` are RouterOS credentials with read access, and `ca.pem` must verify the agent's certificate. A test in `internal/model` fails if a path in the sample is not a registered leaf.
-### gnmic's own metrics
-The sample enables gnmic's `api-server` on `:7890` with `enable-metrics: true`. `/metrics` on that port serves gnmic's own `gnmic_` series (subscription and target state, message counts, output writes). The Prometheus output stays on `:9804` and still carries the device data, so Prometheus scrapes both ports. The api-server also serves a control API that adds and removes targets, and it has no authentication by default. Reach `:7890` only from the monitoring host.
-### What /metrics shows
-Metric names are `gnmi_` followed by the path without list keys, with `/` and `-` turned into `_`. Each list key becomes a label named after its list, for example `interface_name`, `session_address`, `container_name` and `certificate_name`. The BGP neighbour labels are `neighbor_neighbor_address` and `afi_safi_afi_safi_name`. Every series also has `target` (the device), `source` and `subscription_name`. Four devices gave 73 metric names and 2618 series.
-
-| Theme | Metrics (after `gnmi_`) | Notes |
-|---|---|---|
-| Interface counters | `interfaces_interface_state_counters_{in,out}_{octets,pkts,errors,discards}`, `interface_transitions` | Present for every interface. |
-| Unicast, multicast, broadcast, FCS | `..._counters_{in,out}_{unicast,multicast,broadcast}_pkts`, `in_fcs_errors` | Series exist only for ports whose chip reports them. |
-| Ethernet errors | `interfaces_interface_ethernet_state_counters_in_{crc_errors,fragment_frames,jabber_frames,oversize_frames,undersize_frames,mac_pause_frames}`, `out_mac_pause_frames` | Same rule. |
-| Status as numbers | `interfaces_interface_state_oper_status`, `admin_status` | See the number mapping below. |
-| Negotiated link | `interfaces_interface_ethernet_state_negotiated_port_speed` in Mbps (100, 1000, 2500, 10000), `negotiated_duplex_mode` | No series while the link is down. |
-| PoE | `interfaces_interface_ethernet_poe_state_{enabled,power_used}`, `mikrotik_monitoring_poe_port_state_{status,voltage,current}` | `power_used` in watts, `voltage` in volts, `current` in amperes. |
-| LACP | `lacp_interfaces_interface_members_member_state_{synchronization,collecting,distributing,aggregatable}` | Label `member_interface`. |
-| Health | `components_component_state_temperature_instant`, `components_component_fan_state_speed`, `components_component_state_oper_status` (power supplies), `components_component_transceiver_state_{present,fault_condition}` | Only on devices with the sensor. |
-| System | `system_memory_state_{physical,free,used}`, `system_cpus_cpu_state_total_instant`, `..._hardware_interrupt_instant`, `system_state_up_time`, `system_mount_points_mount_point_state_*`, `system_ntp_servers_server_state_{stratum,offset}` | Label `cpu_index` for each core. |
-| BGP | `network_instances_..._neighbor_state_{session_state,peer_as,last_established,enabled}`, `..._afi_safi_state_prefixes_received`, `mikrotik_monitoring_bgp_sessions_session_state_{messages,bytes}_{sent,received}`, `uptime` | `uptime` is nanoseconds. |
-| Services | `mikrotik_monitoring_dhcp_servers_server_state_leases_{total,bound}`, `mikrotik_monitoring_conntrack_state_{entries,max_entries}`, `access_points_..._client_rf_state_rssi`, `..._rx_phy_rate`, `..._tx_phy_rate`, `..._connection_time` | Wi-Fi labels are `access_point_hostname`, `ssid_name` and `client_mac`. |
-| Containers and certificates | `mikrotik_monitoring_containers_container_state_{running,memory_current,cpu_usage,restart_count}`, `certificates_certificate_state_days_remaining` | |
-
-The processors in the sample turn string enums into numbers, because the gnmic Prometheus output drops string values. The mapping is `oper-status` 1 up, 2 down, 3 testing, 4 unknown, 5 dormant, 6 not present, 7 lower layer down (the SNMP `ifOperStatus` numbers); `admin-status` 1 up, 2 down, 3 testing; BGP `session-state` 1 idle, 2 connect, 3 active, 4 opensent, 5 openconfirm, 6 established; `negotiated-duplex-mode` 1 full, 0 half; LACP `synchronization` 1 in sync, 0 out of sync; transceiver `present` 1 or 0; power supply `oper-status` 1 active, 0 inactive; PoE `status` 1 powered on, 2 waiting for load, 3 disabled, 4 overload, 5 short circuit. A value not in a table stays a string and is dropped. `negotiated-port-speed` is converted to Mbps.
-### Encoding and what gnmic drops
-- Both `proto` and `json_ietf` gave the same 73 metric names and 2618 series with the sample processors, on all four devices. JSON_IETF sends `uint64`, `int64` and `decimal64` as strings and gnmic converts numeric strings to floats, so counters stay numeric. The sample uses `proto`, which needs no conversion and carries identities without a module prefix. With `json_ietf` an identity such as `openconfig-if-ethernet:SPEED_10GB` carries its module, which the processor strips.
-- Without the processors, both encodings drop every enum, identity and other string, and keep numbers and booleans (as 1 and 0).
-- Leaf-lists are dropped. The Wi-Fi `ipv4-address` and the certificate `subject-alt-names` do not appear.
-- Strings such as descriptions, vendor names and MAC addresses are not exported. `strings-as-labels` is off, because a label that changes creates a new series.
-- Prometheus values are 64-bit floats, so a counter above 2^53 loses its last bits.
-- Counters are cumulative and reset when RouterOS restarts, so use `rate()` or `increase()`. A base counter reads 0 when RouterOS omits it. Unicast, multicast, broadcast, FCS and the ethernet error counters are absent on chips that do not report them, so do not alert on a missing series.
-- `expiration: 900s` keeps a series for fifteen minutes without a sample, longer than the 300 s container and certificate interval. A device that goes away stops being reported after that.
-### Monitoring audit
-What the agent exposes for monitoring: interface and ethernet counters, operational and administrative state, negotiated speed and duplex, transceiver presence and fault, PoE power and state, LACP members, temperatures, fans and power supplies, memory, per-core CPU, mounts, NTP state, BGP neighbour state, prefix counts and message counters, DHCP lease counts, connection tracking, Wi-Fi clients, container state and certificate expiry. Link flaps are visible as `interface_transitions` and as ON_CHANGE updates of `oper-status`.
-
-What an exporter gets: everything above that is numeric or maps to a number in the sample processors. What it does not get is listed here, with the reason.
-- Firewall rule hit counters: a rule has no stable identity (`.id` or a free-text comment), and OpenConfig has no counters for them.
-- DHCP pool usage: it needs range arithmetic over multi-range pools and a join to the used addresses.
-- The legacy CAPsMAN registration table: the field set differs and the tables are being phased out.
-- Queue and fast-path counters, per-port transmit queue drops: the switch chips used here do not report them.
-- Optical power and temperature on modules without DDM, and on any module in the lab: the modules tested are passive copper cables, so those leaves are not verified on hardware.
-- LACP partner id and key, BGP established transitions, serial numbers, and per-queue or per-VLAN traffic: RouterOS does not report them through REST, or they need another data source.
-### REST load and sample intervals
-Every sample of a leaf is one or more REST calls to the device. The audit log records them as `rest_calls` and `rest_ms`. The table comes from four devices sampled at 10 s for three minutes with every theme in the sample subscribed (about 19 samples per stream), taken from the end-of-stream lines. It shows REST calls per sample and the summed call time per sample, with `GNMI_MONITOR_TTL=30s`. With the cache off (`GNMI_MONITOR_TTL=0`) the `link` theme took 7 to 10 calls and `health` 12, and the other themes were unchanged. The cache only saves the `monitor` calls of the `link` and `health` themes.
-
-| Theme | Calls | Router | PoE switch | Access point | 2.5G switch |
-|---|---|---|---|---|---|
-| `counters` (interfaces and ethernet counters, status) | 6 | 3190 ms | 609 ms | 938 ms | 2331 ms |
-| `link` (speed, PoE, LACP) | 5 to 6 | 2040 ms | 397 ms | 636 ms | 1341 ms |
-| `health` (components, memory, CPU, mounts, NTP) | 11 | 4898 ms | 860 ms | 1550 ms | 3929 ms |
-| `bgp` | 6 | 3334 ms | 322 ms | 461 ms | 1731 ms |
-| `services` (DHCP, conntrack, Wi-Fi) | 5 | 2080 ms | 245 ms | 330 ms | 1737 ms |
-| `slow` (containers, certificates) | 3 | 314 ms | 103 ms | 142 ms | 123 ms |
-
-Everything at 10 s is about 36 calls per round, or 216 calls a minute per device. The intervals in the sample file lower this to about 60 calls a minute per device (157 to 165 calls over a 161 s run, including the first sample of each stream). The call times in the table were measured before the limit below existed.
-
-The agent never has more than 2 REST calls open to one device. The limit covers every request and subscription, and Set and gNOI calls, because they share one queue per device. Calls wait in that queue in arrival order, and a call never passes one that arrived before it. The queue exists only while a device has calls open or waiting.
-
-The CPU read runs alone and first. `GET system/resource` and `GET system/resource/cpu` start only when no other call to that device is open, and nothing else starts until they finish. Within one Get request, these reads finish before the request's other calls start. The reason is that `cpu-load` is an instantaneous reading, and it would otherwise include the agent's own burst of calls.
-
-A request's deadline covers its wait in the queue and the call. A call whose deadline ends while it waits leaves the queue and sends nothing. A request without a deadline gets the 10 s call timeout, which starts when the call gets its slot, so queueing never causes a timeout. A request without a deadline waits until its context ends.
-
-- `counters`: 30 s. Counter data is a rate, and 82 interfaces on the router cost 3.2 s of call time per sample.
-- `link` and `bgp`: 30 s. Monitor answers are reused for 30 s anyway.
-- `health` and `services`: 60 s. Temperatures, memory and lease counts change slowly.
-- `slow`: 300 s. Containers and certificates change in minutes or days.
-- Anything below 5 s is refused by the agent.
-
-The device CPU was read with `/system resource get cpu-load` over SSH while the streams ran. These are single instantaneous readings that include the SSH login, so treat them as rough. At the sample intervals, all 16 readings on the four devices were 0 to 16 %. At 10 s with every theme, the readings were 1 to 46 % on three devices and 2 to 73 % on the access point, with the highest right after the streams started.
-## Agent metrics
+### Agent metrics
 
 With `METRICS_LISTEN` set, the agent serves Prometheus metrics at `/metrics` on that address. The default is off and no listener starts. The endpoint is plain HTTP without authentication and serves nothing else, so firewall it to the monitoring host.
 
@@ -359,28 +297,7 @@ The agent also exports the standard `go_` and `process_` metrics.
 - `resource` is the REST path without its query and without record ids (`*1F` segments), so it names a table, not a record.
 - `target` is the device name from the request. The first 256 distinct names keep their name and later ones are `other`. A request without a target is `none`. User names, passwords and device addresses are never labels.
 
-## TLS for the agent
-
-The agent needs one certificate and private key to serve gNMI. Devices need none for the agent, because it only verifies their public certificates. The key must be an unencrypted PEM file. There is no plaintext mode, because gNMI sends the password in request metadata.
-
-### Automatic renewal with certbot-multidevice
-
-If the router's certificate comes from [mikrotik-certbot-multidevice](https://github.com/n4tash4/mikrotik-certbot-multidevice), the agent can read certbot's own files and follow renewals with no extra step. certbot never overwrites a certificate. It writes `fullchainN.pem` and `privkeyN.pem` with a higher `N` into `archive/<name>/`.
-
-1. Mount that one lineage directory read-only into the agent container. Mount only this directory, not all of `/etc/letsencrypt`, which holds the keys of every device.
-2. Set `TLS_CERT=/le/fullchain*.pem` and `TLS_KEY=/le/privkey*.pem`.
-
-The agent serves the pair with the highest number that has both files. It looks for a newer pair every `TLS_RELOAD_SECONDS` (default 60), on the next new connection. If the newer files fail to load, it logs the error and keeps serving the current certificate. `fullchainN.pem` already holds the whole chain, which clients need.
-
-The first renewal happens about 30 days before expiry. The container log shows `tls: serving ... valid until ...` at start and after each reload.
-
-### Fixed files
-
-A pattern without `*`, `?` or `[` names one file. The agent reloads it when its modification time changes, so replacing the files in place also works. The files must contain the full chain, leaf first. Let's Encrypt's current hierarchy needs two intermediates (`YE1`, then the cross-signed `Root YE`) so that clients holding only an ISRG root can verify it. If clients report `unable to get local issuer certificate`, the chain is incomplete.
-
-RouterOS exports a private key only when you give a passphrase, and then encrypts it, so this route needs `openssl pkey -in x.key -passin pass:<passphrase> -out tls.key` on a workstation. Delete the encrypted export and the decrypted key afterwards. Prefer the certbot route above.
-
-## Layout
+### Layout
 
 | Path | Purpose |
 |---|---|
@@ -395,8 +312,9 @@ RouterOS exports a private key only when you give a passphrase, and then encrypt
 | `examples/gnmic` | Sample gnmic configuration that exports the leaves to Prometheus. |
 | `rsc/` | Example RouterOS deploy script. |
 
+## Procedures
 
-## Build and test
+### Build and test
 
 ```sh
 go test ./...
@@ -406,7 +324,103 @@ go test ./...
 
 The image is `FROM scratch` with one static binary and a CA bundle, so the agent can verify device certificates. A scratch image has no trust store of its own. `arm64` is for the router and switches. `arm32` is `linux/arm/v5` (`GOARM=5`, soft-float) for the hAPs. Both are pure Go with `CGO_ENABLED=0`. The binary is about 12 MB.
 
-## Try it from a workstation
+### Configure TLS
+
+The agent needs one certificate and private key to serve gNMI. Devices need none for the agent, because it only verifies their public certificates. The key must be an unencrypted PEM file. There is no plaintext mode, because gNMI sends the password in request metadata.
+
+#### Automatic renewal with certbot-multidevice
+
+If the router's certificate comes from [mikrotik-certbot-multidevice](https://github.com/n4tash4/mikrotik-certbot-multidevice), the agent can read certbot's own files and follow renewals with no extra step. certbot never overwrites a certificate. It writes `fullchainN.pem` and `privkeyN.pem` with a higher `N` into `archive/<name>/`.
+
+1. Mount that one lineage directory read-only into the agent container. Mount only this directory, not all of `/etc/letsencrypt`, which holds the keys of every device.
+2. Set `TLS_CERT=/le/fullchain*.pem` and `TLS_KEY=/le/privkey*.pem`.
+
+The agent serves the pair with the highest number that has both files. It looks for a newer pair every `TLS_RELOAD_SECONDS` (default 60), on the next new connection. If the newer files fail to load, it logs the error and keeps serving the current certificate. `fullchainN.pem` already holds the whole chain, which clients need.
+
+The first renewal happens about 30 days before expiry. The container log shows `tls: serving ... valid until ...` at start and after each reload.
+
+#### Fixed files
+
+A pattern without `*`, `?` or `[` names one file. The agent reloads it when its modification time changes, so replacing the files in place also works. The files must contain the full chain, leaf first. Let's Encrypt's current hierarchy needs two intermediates (`YE1`, then the cross-signed `Root YE`) so that clients holding only an ISRG root can verify it. If clients report `unable to get local issuer certificate`, the chain is incomplete.
+
+RouterOS exports a private key only when you give a passphrase, and then encrypts it, so this route needs `openssl pkey -in x.key -passin pass:<passphrase> -out tls.key` on a workstation. Delete the encrypted export and the decrypted key afterwards. Prefer the certbot route above.
+
+### Monitor with Prometheus
+
+Prometheus does not speak gNMI. [gnmic](https://gnmic.openconfig.net) subscribes to the agent and serves the values on `/metrics`. The sample `examples/gnmic/gnmic.yaml` does this for counters, link state, health, BGP, DHCP, Wi-Fi clients, containers and certificates. The figures below were measured with gnmic 0.50.0 (commit `674204e7`) against a router, a PoE switch, a small access point and a 2.5G switch on RouterOS 7.25.
+```sh
+docker run --rm -p 9804:9804 -v "$PWD/examples/gnmic:/c" -v "$PWD/ca.pem:/etc/gnmic/ca.pem" \
+    -e GNMIC_USERNAME -e GNMIC_PASSWORD ghcr.io/openconfig/gnmic:latest --config /c/gnmic.yaml subscribe
+```
+Edit the sample first: `targets` holds one entry per device. The key is the device name that the agent receives as `Prefix.Target` (`set-target: true`), and `address` is the agent. `GNMIC_USERNAME` and `GNMIC_PASSWORD` are RouterOS credentials with read access, and `ca.pem` must verify the agent's certificate. A test in `internal/model` fails if a path in the sample is not a registered leaf.
+#### gnmic's own metrics
+The sample enables gnmic's `api-server` on `:7890` with `enable-metrics: true`. `/metrics` on that port serves gnmic's own `gnmic_` series (subscription and target state, message counts, output writes). The Prometheus output stays on `:9804` and still carries the device data, so Prometheus scrapes both ports. The api-server also serves a control API that adds and removes targets, and it has no authentication by default. Reach `:7890` only from the monitoring host.
+#### What /metrics shows
+Metric names are `gnmi_` followed by the path without list keys, with `/` and `-` turned into `_`. Each list key becomes a label named after its list, for example `interface_name`, `session_address`, `container_name` and `certificate_name`. The BGP neighbour labels are `neighbor_neighbor_address` and `afi_safi_afi_safi_name`. Every series also has `target` (the device), `source` and `subscription_name`. Four devices gave 73 metric names and 2618 series.
+
+| Theme | Metrics (after `gnmi_`) | Notes |
+|---|---|---|
+| Interface counters | `interfaces_interface_state_counters_{in,out}_{octets,pkts,errors,discards}`, `interface_transitions` | Present for every interface. |
+| Unicast, multicast, broadcast, FCS | `..._counters_{in,out}_{unicast,multicast,broadcast}_pkts`, `in_fcs_errors` | Series exist only for ports whose chip reports them. |
+| Ethernet errors | `interfaces_interface_ethernet_state_counters_in_{crc_errors,fragment_frames,jabber_frames,oversize_frames,undersize_frames,mac_pause_frames}`, `out_mac_pause_frames` | Same rule. |
+| Status as numbers | `interfaces_interface_state_oper_status`, `admin_status` | See the number mapping below. |
+| Negotiated link | `interfaces_interface_ethernet_state_negotiated_port_speed` in Mbps (100, 1000, 2500, 10000), `negotiated_duplex_mode` | No series while the link is down. |
+| PoE | `interfaces_interface_ethernet_poe_state_{enabled,power_used}`, `mikrotik_monitoring_poe_port_state_{status,voltage,current}` | `power_used` in watts, `voltage` in volts, `current` in amperes. |
+| LACP | `lacp_interfaces_interface_members_member_state_{synchronization,collecting,distributing,aggregatable}` | Label `member_interface`. |
+| Health | `components_component_state_temperature_instant`, `components_component_fan_state_speed`, `components_component_state_oper_status` (power supplies), `components_component_transceiver_state_{present,fault_condition}` | Only on devices with the sensor. |
+| System | `system_memory_state_{physical,free,used}`, `system_cpus_cpu_state_total_instant`, `..._hardware_interrupt_instant`, `system_state_up_time`, `system_mount_points_mount_point_state_*`, `system_ntp_servers_server_state_{stratum,offset}` | Label `cpu_index` for each core. |
+| BGP | `network_instances_..._neighbor_state_{session_state,peer_as,last_established,enabled}`, `..._afi_safi_state_prefixes_received`, `mikrotik_monitoring_bgp_sessions_session_state_{messages,bytes}_{sent,received}`, `uptime` | `uptime` is nanoseconds. |
+| Services | `mikrotik_monitoring_dhcp_servers_server_state_leases_{total,bound}`, `mikrotik_monitoring_conntrack_state_{entries,max_entries}`, `access_points_..._client_rf_state_rssi`, `..._rx_phy_rate`, `..._tx_phy_rate`, `..._connection_time` | Wi-Fi labels are `access_point_hostname`, `ssid_name` and `client_mac`. |
+| Containers and certificates | `mikrotik_monitoring_containers_container_state_{running,memory_current,cpu_usage,restart_count}`, `certificates_certificate_state_days_remaining` | |
+
+The processors in the sample turn string enums into numbers, because the gnmic Prometheus output drops string values. The mapping is `oper-status` 1 up, 2 down, 3 testing, 4 unknown, 5 dormant, 6 not present, 7 lower layer down (the SNMP `ifOperStatus` numbers); `admin-status` 1 up, 2 down, 3 testing; BGP `session-state` 1 idle, 2 connect, 3 active, 4 opensent, 5 openconfirm, 6 established; `negotiated-duplex-mode` 1 full, 0 half; LACP `synchronization` 1 in sync, 0 out of sync; transceiver `present` 1 or 0; power supply `oper-status` 1 active, 0 inactive; PoE `status` 1 powered on, 2 waiting for load, 3 disabled, 4 overload, 5 short circuit. A value not in a table stays a string and is dropped. `negotiated-port-speed` is converted to Mbps.
+#### Encoding and what gnmic drops
+- Both `proto` and `json_ietf` gave the same 73 metric names and 2618 series with the sample processors, on all four devices. JSON_IETF sends `uint64`, `int64` and `decimal64` as strings and gnmic converts numeric strings to floats, so counters stay numeric. The sample uses `proto`, which needs no conversion and carries identities without a module prefix. With `json_ietf` an identity such as `openconfig-if-ethernet:SPEED_10GB` carries its module, which the processor strips.
+- Without the processors, both encodings drop every enum, identity and other string, and keep numbers and booleans (as 1 and 0).
+- Leaf-lists are dropped. The Wi-Fi `ipv4-address` and the certificate `subject-alt-names` do not appear.
+- Strings such as descriptions, vendor names and MAC addresses are not exported. `strings-as-labels` is off, because a label that changes creates a new series.
+- Prometheus values are 64-bit floats, so a counter above 2^53 loses its last bits.
+- Counters are cumulative and reset when RouterOS restarts, so use `rate()` or `increase()`. A base counter reads 0 when RouterOS omits it. Unicast, multicast, broadcast, FCS and the ethernet error counters are absent on chips that do not report them, so do not alert on a missing series.
+- `expiration: 900s` keeps a series for fifteen minutes without a sample, longer than the 300 s container and certificate interval. A device that goes away stops being reported after that.
+#### Monitoring audit
+What the agent exposes for monitoring: interface and ethernet counters, operational and administrative state, negotiated speed and duplex, transceiver presence and fault, PoE power and state, LACP members, temperatures, fans and power supplies, memory, per-core CPU, mounts, NTP state, BGP neighbour state, prefix counts and message counters, DHCP lease counts, connection tracking, Wi-Fi clients, container state and certificate expiry. Link flaps are visible as `interface_transitions` and as ON_CHANGE updates of `oper-status`.
+
+What an exporter gets: everything above that is numeric or maps to a number in the sample processors. What it does not get is listed here, with the reason.
+- Firewall rule hit counters: a rule has no stable identity (`.id` or a free-text comment), and OpenConfig has no counters for them.
+- DHCP pool usage: it needs range arithmetic over multi-range pools and a join to the used addresses.
+- The legacy CAPsMAN registration table: the field set differs and the tables are being phased out.
+- Queue and fast-path counters, per-port transmit queue drops: the switch chips used here do not report them.
+- Optical power and temperature on modules without DDM, and on any module in the lab: the modules tested are passive copper cables, so those leaves are not verified on hardware.
+- LACP partner id and key, BGP established transitions, serial numbers, and per-queue or per-VLAN traffic: RouterOS does not report them through REST, or they need another data source.
+#### REST load and sample intervals
+Every sample of a leaf is one or more REST calls to the device. The audit log records them as `rest_calls` and `rest_ms`. The table comes from four devices sampled at 10 s for three minutes with every theme in the sample subscribed (about 19 samples per stream), taken from the end-of-stream lines. It shows REST calls per sample and the summed call time per sample, with `GNMI_MONITOR_TTL=30s`. With the cache off (`GNMI_MONITOR_TTL=0`) the `link` theme took 7 to 10 calls and `health` 12, and the other themes were unchanged. The cache only saves the `monitor` calls of the `link` and `health` themes.
+
+| Theme | Calls | Router | PoE switch | Access point | 2.5G switch |
+|---|---|---|---|---|---|
+| `counters` (interfaces and ethernet counters, status) | 6 | 3190 ms | 609 ms | 938 ms | 2331 ms |
+| `link` (speed, PoE, LACP) | 5 to 6 | 2040 ms | 397 ms | 636 ms | 1341 ms |
+| `health` (components, memory, CPU, mounts, NTP) | 11 | 4898 ms | 860 ms | 1550 ms | 3929 ms |
+| `bgp` | 6 | 3334 ms | 322 ms | 461 ms | 1731 ms |
+| `services` (DHCP, conntrack, Wi-Fi) | 5 | 2080 ms | 245 ms | 330 ms | 1737 ms |
+| `slow` (containers, certificates) | 3 | 314 ms | 103 ms | 142 ms | 123 ms |
+
+Everything at 10 s is about 36 calls per round, or 216 calls a minute per device. The intervals in the sample file lower this to about 60 calls a minute per device (157 to 165 calls over a 161 s run, including the first sample of each stream).
+
+The agent never has more than 2 REST calls open to one device. The limit covers every request and subscription, and Set and gNOI calls, because they share one queue per device. Calls wait in that queue in arrival order, and a call never passes one that arrived before it. The queue exists only while a device has calls open or waiting.
+
+The CPU read runs alone and first. `GET system/resource` and `GET system/resource/cpu` start only when no other call to that device is open, and nothing else starts until they finish. Within one Get request, these reads finish before the request's other calls start. The reason is that `cpu-load` is an instantaneous reading, and it would otherwise include the agent's own burst of calls.
+
+A request's deadline covers its wait in the queue and the call. A call whose deadline ends while it waits leaves the queue and sends nothing. A request without a deadline gets the 10 s call timeout, which starts when the call gets its slot, so queueing never causes a timeout. A request without a deadline waits until its context ends.
+
+- `counters`: 30 s. Counter data is a rate, and 82 interfaces on the router cost 3.2 s of call time per sample.
+- `link` and `bgp`: 30 s. Monitor answers are reused for 30 s anyway.
+- `health` and `services`: 60 s. Temperatures, memory and lease counts change slowly.
+- `slow`: 300 s. Containers and certificates change in minutes or days.
+- Anything below 5 s is refused by the agent.
+
+The device CPU was read with `/system resource get cpu-load` over SSH while the streams ran. These are single instantaneous readings that include the SSH login, so treat them as rough. At the sample intervals, all 16 readings on the four devices were 0 to 16 %. At 10 s with every theme, the readings were 1 to 46 % on three devices and 2 to 73 % on the access point, with the highest right after the streams started.
+
+## Verify
 
 With [gnmic](https://gnmic.openconfig.net):
 
@@ -424,10 +438,81 @@ gnmic -a gnmi.example.com:9339 -u alice -p '<password>' subscribe --target switc
 
 `alice` is a RouterOS user on `switch1`. The same name and password must work on each device you target.
 
-## DNS
+## Gotchas and debugging
 
-The agent resolves target names with the resolver you give the container (`dns=` in RouterOS). That resolver must know your device names. A wildcard DNS record makes every typo resolve to some address; the allow list then refuses it with `PermissionDenied` instead of `NotFound`.
+### A request fails with `500 not allowed (9)`
 
-## Network placement
+**Symptom.** The device answers `500 not allowed (9)`, sometimes only some of the time.
+**Cause.** The user's group lacks the `api` policy. A REST login opens an internal API session, and an existing session keeps working until the inactivity timeout.
+**Fix.** Add `api` to the group, and restrict the user and the `api` service with `address=`. See [Requirements](#requirements).
 
-Run the agent where it can reach the management network and where only management hosts can reach it. A RouterOS container sits on its own veth, so allow the veth in the firewall to the management subnet and nothing more. The agent sees every caller's password in memory, so keep it off untrusted networks.
+### A mistyped target gives `PermissionDenied`
+
+**Symptom.** A typo in the target returns `PermissionDenied`, not `NotFound`.
+**Cause.** A wildcard DNS record resolves the name to an address outside `ALLOW_CIDRS`.
+**Fix.** Remove the wildcard record or accept the code. See [DNS](#dns).
+
+### Clients report `unable to get local issuer certificate`
+
+**Symptom.** A client cannot verify the agent's certificate.
+**Cause.** The certificate file has an incomplete chain. Let's Encrypt's current hierarchy needs two intermediates so that clients holding only an ISRG root can verify it.
+**Fix.** Serve the full chain, leaf first. `fullchainN.pem` from certbot has it. See [Fixed files](#fixed-files).
+
+### Set is refused with a guard message
+
+**Symptom.** A Set that changes an address, a VLAN interface or a static route is refused.
+**Cause.** The change touches an address the agent uses to reach the device, or its subnet. A default route in `main` always contains one.
+**Fix.** Change it on the device. See [Safety guards](#safety-guards).
+
+### A Set fails half way
+
+**Symptom.** Some changes of a Set are applied and a later one fails.
+**Cause.** RouterOS has no transaction across calls. The agent validates the whole request first, so a failure while writing is not rolled back.
+**Fix.** Read the state, then repeat the missing changes.
+
+### A leaf-list set with gnmic loses its brackets
+
+**Symptom.** `--update-value` writes one string instead of a list.
+**Cause.** gnmic splits the argument on commas and drops the brackets.
+**Fix.** Use `--update 'path:::json:::["a","b"]'`.
+
+### An ON_CHANGE subscription misses a change
+
+**Symptom.** A change that reverts quickly is not reported, or counters report on every sample.
+**Cause.** ON_CHANGE is sampled every `GNMI_ONCHANGE_INTERVAL`, not pushed. Counters change on every sample.
+**Fix.** Subscribe to state leaves such as `oper-status`, not counters. Lower `GNMI_ONCHANGE_INTERVAL`, not below `5s`.
+
+### `/stp/rstp/state` is missing or lags
+
+**Symptom.** The bridge-level spanning tree leaves are absent, or up to 30 seconds old.
+**Cause.** They are listed only when exactly one enabled bridge runs RSTP. The answer of the RouterOS `monitor` command is cached for `GNMI_MONITOR_TTL`.
+**Fix.** Read the per-port data instead, or set `GNMI_MONITOR_TTL=0`.
+
+### Prometheus shows no series for a string or a leaf-list
+
+**Symptom.** Descriptions, MAC addresses, Wi-Fi `ipv4-address` and `subject-alt-names` are not in `/metrics`.
+**Cause.** The gnmic Prometheus output drops strings and leaf-lists. The sample processors turn the listed enums into numbers.
+**Fix.** Add a processor for the enum, or read the value with a Get. See [Encoding and what gnmic drops](#encoding-and-what-gnmic-drops).
+
+### Alerts fire on a missing counter
+
+**Symptom.** An alert on a unicast, multicast, broadcast, FCS or ethernet error counter fires on some devices.
+**Cause.** The switch chip does not report those counters, so the series does not exist.
+**Fix.** Do not alert on a missing series.
+
+### Device CPU rises during monitoring
+
+**Symptom.** The device CPU rises while subscriptions run.
+**Cause.** Every sample is one or more REST calls.
+**Fix.** Use the sample intervals in the sample `gnmic.yaml` and keep each interval at 5 seconds or more. See [REST load and sample intervals](#rest-load-and-sample-intervals).
+
+### The metrics endpoints answer without authentication
+
+**Symptom.** Anyone who reaches `:9340` or gnmic's `:7890` can read metrics, and gnmic's API can add and remove targets.
+**Cause.** Neither endpoint has authentication.
+**Fix.** Firewall both to the monitoring host.
+
+## Related
+
+- [RouterOS container documentation](https://help.mikrotik.com/docs/display/ROS/Container)
+- [mikrotik-certbot-multidevice](https://github.com/n4tash4/mikrotik-certbot-multidevice): certificate renewal for the agent
