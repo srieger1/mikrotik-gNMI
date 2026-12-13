@@ -1,5 +1,7 @@
 # mikrotik-gNMI
 
+## Scope
+
 A gNMI server for RouterOS. One agent runs in a [RouterOS container](https://help.mikrotik.com/docs/display/ROS/Container) and answers for many devices. It serves gNMI over TLS and translates each request into calls to the REST API of the device the request names.
 
 It covers the parts of OpenConfig that map directly onto RouterOS. Anything that needs a complicated translation between the two (firewall, for example) is left out for now. Bridge VLANs and spanning tree are read-only.
@@ -20,6 +22,14 @@ Run the agent where it can reach the management network and where only managemen
 ### DNS
 
 The agent resolves target names with the resolver you give the container (`dns=` in RouterOS). That resolver must know your device names. A wildcard DNS record makes every typo resolve to some address; the allow list then refuses it with `PermissionDenied` instead of `NotFound`.
+
+## Current state
+
+- The agent serves gNMI Get, Set and Subscribe and gNOI System (Ping, Traceroute, Time, Reboot) over TLS. Bridge VLANs and spanning tree are read-only.
+- With `METRICS_LISTEN` set, the agent exports eight `mikrotik_gnmi_` metrics. See [Agent metrics](#agent-metrics).
+- With the sample gnmic configuration, a fleet exports about 70 `gnmi_` metric names. See [What /metrics shows](#what-metrics-shows). Device CPU is not exported.
+- The monitoring figures were measured with gnmic 0.50.0 on RouterOS 7.25.
+
 
 ## Reference
 
@@ -289,7 +299,17 @@ With `METRICS_LISTEN` set, the agent serves Prometheus metrics at `/metrics` on 
 | `mikrotik_gnmi_rpc_requests_total` | counter | `target`, `rpc`, `code` |
 | `mikrotik_gnmi_subscriptions_active` | gauge | `target`, `mode` |
 
-The agent also exports the standard `go_` and `process_` metrics.
+The agent also exports the standard `go_` and `process_` metrics. A histogram is exposed as three kinds of series: `mikrotik_gnmi_rest_request_duration_seconds_bucket` (with `le`), `_sum` and `_count`. Query the 95th percentile with `histogram_quantile(0.95, sum by (le) (rate(mikrotik_gnmi_rest_request_duration_seconds_bucket[5m])))`. The mean is `rate(..._sum) / rate(..._count)`.
+
+Typical queries:
+
+| Question | Query |
+|---|---|
+| REST calls per second sent to each device | `sum by (target) (rate(mikrotik_gnmi_rest_requests_total[5m]))` |
+| REST failures by class | `sum by (target, error_class) (rate(mikrotik_gnmi_rest_errors_total[5m]))` |
+| Mean wait for a REST slot | `rate(mikrotik_gnmi_rest_gate_wait_seconds_total[5m]) / rate(mikrotik_gnmi_rest_gate_waits_total[5m])` |
+| Streams refused with `NotFound` | `sum by (target) (rate(mikrotik_gnmi_rpc_requests_total{code="NotFound",rpc="/gnmi.gNMI/Subscribe"}[5m]))` |
+| Open Subscribe streams | `sum by (target) (mikrotik_gnmi_subscriptions_active{mode="STREAM"})` |
 
 - `rest_requests_total` counts every REST request sent to a device, which is the load the device sees. A call that leaves the queue before it gets a slot sends nothing and is not counted. Its gRPC code shows in `rpc_requests_total`.
 - `rest_errors_total` counts failed requests. `error_class` is `3xx`, `4xx`, `5xx` (the HTTP status class), `timeout`, `canceled`, `connection` or `decode` (the answer was not valid JSON).
@@ -313,6 +333,13 @@ The agent also exports the standard `go_` and `process_` metrics.
 | `internal/tlsreload` | Serves the newest certificate pair and reloads it without a restart. |
 | `examples/gnmic` | Sample gnmic configuration that exports the leaves to Prometheus. |
 | `rsc/` | Example RouterOS deploy script. |
+
+## Rules
+
+- Give each person their own RouterOS user. The agent passes the caller's credentials through and holds no credentials of its own.
+- Keep the gNMI port, `METRICS_LISTEN` and gnmic's api-server (`:7890`) reachable only from management and monitoring hosts. The metrics endpoints have no authentication.
+- Select a device in Prometheus with the `target` label, not `instance`.
+- Keep this repository free of real addresses, domains, device names, credentials and keys. Use placeholders such as `example.com` and `10.0.10.0/24`.
 
 ## Procedures
 
@@ -355,10 +382,38 @@ docker run --rm -p 9804:9804 -v "$PWD/examples/gnmic:/c" -v "$PWD/ca.pem:/etc/gn
     -e GNMIC_USERNAME -e GNMIC_PASSWORD ghcr.io/openconfig/gnmic:latest --config /c/gnmic.yaml subscribe
 ```
 Edit the sample first: `targets` holds one entry per device. The key is the device name that the agent receives as `Prefix.Target` (`set-target: true`), and `address` is the agent. `GNMIC_USERNAME` and `GNMIC_PASSWORD` are RouterOS credentials with read access, and `ca.pem` must verify the agent's certificate. A test in `internal/model` fails if a path in the sample is not a registered leaf.
+#### Scrape configuration
+Prometheus needs one job for each endpoint. The agent, gnmic's Prometheus output and gnmic's api-server are separate targets. Use `target`, not `instance`, to select a device: `instance` on a `gnmi_` series is the gnmic address.
+```yaml
+scrape_configs:
+  - job_name: gnmic            # device series, gnmi_*
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["gnmic.example.com:9804"]
+  - job_name: gnmic-api        # gnmic_*, grpc_client_*
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["gnmic.example.com:7890"]
+  - job_name: gnmi-agent       # mikrotik_gnmi_*
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["agent.example.com:9340"]   # METRICS_LISTEN
+```
+Each job also gets `up` and the `scrape_*` series from Prometheus. `up{job="gnmi-agent"}` is 0 when the agent is down, and `gnmic_target_up` is 0 for a device gnmic cannot reach through the agent.
 #### gnmic's own metrics
 The sample enables gnmic's `api-server` on `:7890` with `enable-metrics: true`. `/metrics` on that port serves gnmic's own `gnmic_` series (subscription and target state, message counts, output writes). The Prometheus output stays on `:9804` and still carries the device data, so Prometheus scrapes both ports. The api-server also serves a control API that adds and removes targets, and it has no authentication by default. Reach `:7890` only from the monitoring host.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `gnmic_target_up` | gauge | `name` | 1 when the gNMI connection to the target is established, otherwise 0. |
+| `gnmic_target_connection_state` | gauge | `name` | gRPC connection state: 0 unknown, 1 idle, 2 connecting, 3 ready, 4 transient failure, 5 shutdown. |
+| `gnmic_subscribe_number_of_received_subscribe_response_messages_total` | counter | `source`, `subscription` | Subscribe responses received. |
+| `gnmic_subscribe_number_of_failed_subscribe_request_messages_total` | counter | `source`, `subscription` | Subscribe requests that failed. |
+| `grpc_client_started_total`, `grpc_client_handled_total`, `grpc_client_msg_received_total`, `grpc_client_msg_sent_total` | counter | `grpc_service`, `grpc_method`, `grpc_type`; `handled` also has `grpc_code` | gRPC client counters for gnmic's Subscribe streams. They have no device label. |
+
+`name` and `source` hold the device name, the same value as the `target` label on the device series. Port `7890` also serves gnmic's `go_` and `process_` series. A `gnmic_target_up` of 0, or a rising `failed_subscribe` counter for one `subscription`, shows a stream that gnmic cannot keep open. A `grpc_code="NotFound"` series that grows means the agent refuses a subscribed path; see [A subscription ends with `NotFound`](#a-subscription-ends-with-notfound).
 #### What /metrics shows
-Metric names are `gnmi_` followed by the path without list keys, with `/` and `-` turned into `_`. Each list key becomes a label named after its list, for example `interface_name`, `session_address`, `container_name` and `certificate_name`. The BGP neighbour labels are `neighbor_neighbor_address` and `afi_safi_afi_safi_name`. Every series also has `target` (the device), `source` and `subscription_name`. Four devices gave 73 metric names and 2618 series.
+Metric names are `gnmi_` followed by the path without list keys, with `/` and `-` turned into `_`. Each list key becomes a label named after its list, for example `interface_name`, `session_address`, `container_name` and `certificate_name`. The BGP neighbour labels are `neighbor_neighbor_address` and `afi_safi_afi_safi_name`. The other list-key labels are `component_name`, `mount_point_name`, `server_address` (NTP), `server_name` (DHCP), `port_name` (PoE), `member_interface` (LACP, next to `interface_name`), `network_instance_name`, `protocol_identifier` and `protocol_name` (BGP). Every series also has `target` (the device), `source` and `subscription_name`. `source` has the same value as `target`. Four devices gave 73 metric names and 2618 series. A fleet of 15 devices with the sample gave 70 metric names and about 6600 series.
 
 | Theme | Metrics (after `gnmi_`) | Notes |
 |---|---|---|
@@ -369,11 +424,22 @@ Metric names are `gnmi_` followed by the path without list keys, with `/` and `-
 | Negotiated link | `interfaces_interface_ethernet_state_negotiated_port_speed` in Mbps (100, 1000, 2500, 10000), `negotiated_duplex_mode` | No series while the link is down. |
 | PoE | `interfaces_interface_ethernet_poe_state_{enabled,power_used}`, `mikrotik_monitoring_poe_port_state_{status,voltage,current}` | `power_used` in watts, `voltage` in volts, `current` in amperes. |
 | LACP | `lacp_interfaces_interface_members_member_state_{synchronization,collecting,distributing,aggregatable}` | Label `member_interface`. |
-| Health | `components_component_state_temperature_instant`, `components_component_fan_state_speed`, `components_component_state_oper_status` (power supplies), `components_component_transceiver_state_{present,fault_condition}` | Only on devices with the sensor. |
-| System | `system_memory_state_{physical,free,used}`, `system_state_up_time`, `system_mount_points_mount_point_state_*`, `system_ntp_servers_server_state_{stratum,offset}` | |
-| BGP | `network_instances_..._neighbor_state_{session_state,peer_as,last_established,enabled}`, `..._afi_safi_state_prefixes_received`, `mikrotik_monitoring_bgp_sessions_session_state_{messages,bytes}_{sent,received}`, `uptime` | `uptime` is nanoseconds. |
-| Services | `mikrotik_monitoring_dhcp_servers_server_state_leases_{total,bound}`, `mikrotik_monitoring_conntrack_state_{entries,max_entries}`, `access_points_..._client_rf_state_rssi`, `..._rx_phy_rate`, `..._tx_phy_rate`, `..._connection_time` | Wi-Fi labels are `access_point_hostname`, `ssid_name` and `client_mac`. |
-| Containers and certificates | `mikrotik_monitoring_containers_container_state_{running,memory_current,cpu_usage,restart_count}`, `certificates_certificate_state_days_remaining` | |
+| Health | `components_component_state_temperature_instant` (degrees Celsius), `components_component_fan_state_speed` (RPM), `components_component_state_oper_status` (power supplies), `components_component_power_supply_state_input_voltage` (volts) | Only on devices with the sensor. The temperature family also carries SFP module temperature, under the port's `component_name`. Some sensors that exist but read nothing report 0. |
+| Transceivers | `components_component_transceiver_state_{present,fault_condition,vendor_rev}`, and the DDM leaves `..._transceiver_state_{input_power,output_power,laser_bias_current,supply_voltage}_instant` | Label `component_name`. Power is in dBm, bias current in mA, supply voltage in volts. The DDM series exist only for modules that report diagnostics. `vendor_rev` is a string that gnmic exports only when it reads as a number; use it to detect a change, not as a measurement. |
+| System | `system_memory_state_{physical,free,used}` in bytes, `system_state_up_time` in nanoseconds, `system_mount_points_mount_point_state_{size,available,utilized,read_only}` (label `mount_point_name`, sizes in megabytes of 10^6 bytes), `system_ntp_servers_server_state_{stratum,offset}` (label `server_address`, offset in nanoseconds) | `stratum` and `offset` appear only for the server the clock is synchronised to. |
+| BGP | `network_instances_..._neighbor_state_session_state`, `..._afi_safi_state_prefixes_received`, `mikrotik_monitoring_bgp_sessions_session_state_{messages,bytes}_{sent,received}`, `..._session_state_uptime` | `uptime` is nanoseconds and is absent for a session that is not established. The sample subscribes only to `session-state` and `prefixes` under the neighbour, so `peer-as`, `last-established` and `enabled` are not exported. The message and byte families are counters. |
+| Services | `mikrotik_monitoring_dhcp_servers_server_state_leases_{total,bound}` (label `server_name`), `mikrotik_monitoring_conntrack_state_{entries,max_entries}`, `access_points_access_point_ssids_ssid_clients_client_client_rf_state_{rssi,rx_phy_rate,tx_phy_rate}`, `..._client_connection_state_connection_time` | Wi-Fi labels are `access_point_hostname`, `ssid_name` and `client_mac`. `rssi` is in dBm and the phy rates are whole Mbps. `connection_time` is a Unix time in nanoseconds, so `time() - value / 1e9` is the connection age in seconds. |
+| Containers and certificates | `mikrotik_monitoring_containers_container_state_{running,memory_current,cpu_usage,restart_count}` (label `container_name`; memory in bytes, `cpu_usage` in percent), `certificates_certificate_state_days_remaining` (label `certificate_name`) | `days_remaining` is negative once the certificate has expired. |
+
+A family is a counter or a gauge by meaning only. gnmic writes every `gnmi_` family as `untyped`, so Prometheus metadata does not say which. Counters are the `counters_*` families, `interface_transitions`, the BGP message and byte families and `restart_count`. Use `rate()` or `increase()` on those and nothing else. A rate window should be at least four times the sample interval of the subscription. Each series carries `subscription_name`, which tells you the interval.
+
+| `subscription_name` | Interval |
+|---|---|
+| `counters`, `link`, `bgp` | 30 s |
+| `health`, `services` | 60 s |
+| `slow` | 300 s |
+
+Prometheus scrapes gnmic every 30 s in the example below, so an interval shorter than that gains nothing.
 
 The processors in the sample turn string enums into numbers, because the gnmic Prometheus output drops string values. The mapping is `oper-status` 1 up, 2 down, 3 testing, 4 unknown, 5 dormant, 6 not present, 7 lower layer down (the SNMP `ifOperStatus` numbers); `admin-status` 1 up, 2 down, 3 testing; BGP `session-state` 1 idle, 2 connect, 3 active, 4 opensent, 5 openconfirm, 6 established; `negotiated-duplex-mode` 1 full, 0 half; LACP `synchronization` 1 in sync, 0 out of sync; transceiver `present` 1 or 0; power supply `oper-status` 1 active, 0 inactive; PoE `status` 1 powered on, 2 waiting for load, 3 disabled, 4 overload, 5 short circuit. A value not in a table stays a string and is dropped. `negotiated-port-speed` is converted to Mbps.
 #### Encoding and what gnmic drops
@@ -421,6 +487,8 @@ A request's deadline covers its wait in the queue and the call. A call whose dea
 #### CPU is not exported
 The agent does not export device CPU. RouterOS `cpu-load` and the per-core `load` in `system/resource/cpu` are short-window readings, so they read the agent's own polling bursts. Two devices were read once a second for 75 s over SSH, with the agent polling throughout. The per-core mean matched `cpu-load` within 1 point in every burst, so per-core load removes none of the distortion.
 
+A subscription that lists `/system/cpus` returns no data. Series from an earlier configuration stay in Prometheus until retention removes them, so `gnmi_system_cpus_cpu_state_total_instant` and `gnmi_system_cpus_cpu_state_hardware_interrupt_instant` can still appear in the name list.
+
 | Device | Series | Median | p90 | Max | Mean |
 |---|---|---|---|---|---|
 | Router | `cpu-load` | 10 | 25 | 54 | 13.7 |
@@ -457,6 +525,12 @@ gnmic -a gnmi.example.com:9339 -u alice -p '<password>' subscribe --target switc
 **Symptom.** The device answers `500 not allowed (9)`, sometimes only some of the time.
 **Cause.** The user's group lacks the `api` policy. A REST login opens an internal API session, and an existing session keeps working until the inactivity timeout.
 **Fix.** Add `api` to the group, and restrict the user and the `api` service with `address=`. See [Requirements](#requirements).
+
+### A subscription ends with `NotFound`
+
+**Symptom.** Some series of a gnmic subscription stop, while others in the same subscription keep arriving. `gnmic_subscribe_number_of_failed_subscribe_request_messages_total` and `mikrotik_gnmi_rpc_requests_total{code="NotFound",rpc="/gnmi.gNMI/Subscribe"}` keep rising. Typical case: after the agent dropped `/system/cpus`, a `health` subscription that still lists it lost `system_state_up_time`, the mount point families and the NTP families, which sit after it in the path list, and kept only `/components` and `/system/memory`.
+**Cause.** A subscribed path that the agent no longer serves ends the Subscribe stream with `NotFound`, and gnmic reconnects and repeats. The case above was seen on a live fleet. The missing series were the ones listed after the dead path, which fits a stream that ends at that path.
+**Fix.** Remove the path from the gnmic configuration and compare the running configuration (`GET /api/v1/config/subscriptions` on the api-server) with `examples/gnmic/gnmic.yaml`. Series gnmic has already exported stay in Prometheus for 15 minutes (`expiration: 900s`) and then disappear.
 
 ### A mistyped target gives `PermissionDenied`
 
