@@ -3,6 +3,7 @@ package model
 import (
 	"strconv"
 	"strings"
+	"time"
 )
 
 const stpTypes = "openconfig-spanning-tree-types"
@@ -203,6 +204,55 @@ var tSTPPort = &Table{Needs: stpNeeds, Load: func(f Fetch) ([]Row, error) {
 	return out, nil
 }}
 
+// tSTPMonitor has the topology-change counters of the ports of enabled RSTP
+// bridges. They exist only in the port monitor, which one call reads for all
+// ports.
+var tSTPMonitor = &Table{Needs: stpNeeds, Load: func(f Fetch) ([]Row, error) {
+	rstp, _, err := stpBridges(f)
+	if err != nil {
+		return nil, err
+	}
+	on := map[string]bool{}
+	for _, b := range rstp {
+		on[str2(b, "name")] = true
+	}
+	ports, err := f("interface/bridge/port")
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, p := range ports {
+		if id := str2(p, ".id"); id != "" && on[str2(p, "bridge")] {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	mon, err := f(monitorResource("interface/bridge/port", strings.Join(ids, ",")))
+	if err != nil {
+		return nil, err
+	}
+	var out []Row
+	for _, m := range mon {
+		name := str2(m, "interface")
+		if name == "" {
+			continue
+		}
+		r := Row{"name": name}
+		for _, field := range []string{"topology-changes", "discard-transitions"} {
+			if n, err := strconv.ParseUint(str2(m, field), 10, 64); err == nil {
+				r[field] = n
+			}
+		}
+		if d, err := parseDuration(str2(m, "last-topology-change")); err == nil {
+			r["since-change"] = uint64(d / time.Second)
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}}
+
 func (m *Model) addSTP() {
 	none := keyFns{}
 	m.add("/stp/global/state/enabled-protocol", tSTPGlobal, none, LeafList, func(r Row) (any, bool) {
@@ -245,4 +295,9 @@ func (m *Model) addSTP() {
 	m.add(port+"designated-bridge-address", tSTPPort, pk, String, str("dbridge-address"))
 	m.add(port+"role", tSTPPort, pk, String, str("role"), withIdentity(stpTypes))
 	m.add(port+"port-state", tSTPPort, pk, String, str("state"), withIdentity(stpTypes))
+	mk := keyFns{"interface.name": keyField("name")}
+	const mon = "/" + MonitoringModule + "/stp/interface[name]/state/"
+	m.add(mon+"topology-changes", tSTPMonitor, mk, Uint64, uintValue("topology-changes"))
+	m.add(mon+"discard-transitions", tSTPMonitor, mk, Uint64, uintValue("discard-transitions"))
+	m.add(mon+"seconds-since-topology-change", tSTPMonitor, mk, Uint64, uintValue("since-change"))
 }

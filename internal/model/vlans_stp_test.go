@@ -280,6 +280,27 @@ func TestSTPMonitorMissingStillGivesPorts(t *testing.T) {
 	absent(t, got, "/stp/rstp/state/root-cost", "/stp/rstp/state/designated-root-address")
 }
 
+func TestSTPTopologyChangeCounters(t *testing.T) {
+	d := stpFixture(false)
+	d.data["interface/bridge/port/monitor *1,*2,*3,*4,*5,*7"] = []Row{
+		{"interface": "ether1", "topology-changes": "12", "discard-transitions": "3", "last-topology-change": "1h2m3s"},
+		{"interface": "ether2", "topology-changes": "0", "discard-transitions": "0"},
+	}
+	got := get(t, d, pb.GetRequest_ALL, "/mikrotik-monitoring/stp")
+	p := func(n, leaf string) string { return "/mikrotik-monitoring/stp/interface[name=" + n + "]/state/" + leaf }
+	expect(t, got, map[string]any{
+		p("ether1", "topology-changes"):              uint64(12),
+		p("ether1", "discard-transitions"):           uint64(3),
+		p("ether1", "seconds-since-topology-change"): uint64(3723),
+		p("ether2", "topology-changes"):              uint64(0),
+		p("ether2", "discard-transitions"):           uint64(0),
+	})
+	absent(t, got, p("ether2", "seconds-since-topology-change"), p("ether7", "topology-changes"), p("ether8", "topology-changes"))
+	if n := d.commands["interface/bridge/port/monitor *1,*2,*3,*4,*5,*7"]; n != 1 {
+		t.Errorf("monitor calls = %d, want one for all ports", n)
+	}
+}
+
 func TestMonitorResourceRoundTrip(t *testing.T) {
 	cmd, args, ok := monitorCall(monitorResource("interface/bridge/port", "*1,*2"))
 	if !ok || cmd != "interface/bridge/port/monitor" || args["numbers"] != "*1,*2" || args["once"] != "" {
