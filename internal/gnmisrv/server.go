@@ -38,13 +38,24 @@ type Server struct {
 	// for the same caller and device. Zero turns the cache off. Set it before
 	// the first request.
 	MonitorTTL time.Duration
+	// LiveSampleInterval is the longest interval a live table (RouterOS API
+	// "print =interval=") prints its menu at for a SAMPLE subscription; a
+	// sample then reads values at most this old.
+	LiveSampleInterval time.Duration
+	// MinLiveSampleInterval is the shortest sample_interval a stream may ask
+	// for when every menu it reads has a live table.
+	MinLiveSampleInterval time.Duration
+	// LiveOnChangeInterval is how often an ON_CHANGE subscription prints a
+	// menu that has no listen (singletons such as system/identity).
+	LiveOnChangeInterval time.Duration
 
 	monitorOnce  sync.Once
 	monitorCache *monitorCache
 }
 
 func New(f *routeros.Fleet) *Server {
-	return &Server{fleet: f, model: model.New(), MinSampleInterval: 5 * time.Second, OnChangeInterval: 10 * time.Second, MonitorTTL: 30 * time.Second}
+	return &Server{fleet: f, model: model.New(), MinSampleInterval: 5 * time.Second, OnChangeInterval: 10 * time.Second, MonitorTTL: 30 * time.Second,
+		LiveSampleInterval: time.Second, MinLiveSampleInterval: time.Second, LiveOnChangeInterval: time.Second}
 }
 
 // Capabilities does not touch a device, so it needs no credentials.

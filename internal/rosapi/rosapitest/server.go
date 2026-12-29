@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"crypto/tls"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,7 @@ type Server struct {
 	mu      sync.Mutex
 	conns   []*conn
 	changed chan struct{}
+	section int
 }
 
 type conn struct {
@@ -133,6 +135,12 @@ func (s *Server) serve(nc net.Conn) {
 			c.listens[tag] = menu
 			c.mu.Unlock()
 			s.notify()
+		case strings.HasSuffix(cmd, "/print") && attrs["interval"] != "":
+			// A print that repeats: Section sends its records.
+			c.mu.Lock()
+			c.listens[tag] = "print:" + strings.Trim(strings.TrimSuffix(cmd, "/print"), "/")
+			c.mu.Unlock()
+			s.notify()
 		case cmd == "/cancel":
 			c.mu.Lock()
 			_, ok := c.listens[attrs["tag"]]
@@ -151,6 +159,7 @@ func (s *Server) serve(nc net.Conn) {
 }
 
 // Listening returns how many listens are running on menu, over all sessions.
+// "print:<menu>" counts the repeating prints of menu.
 func (s *Server) Listening(menu string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -196,6 +205,34 @@ func (s *Server) Push(menu string, attrs ...string) {
 				words = append(words, "="+a)
 			}
 			c.send(append(words, ".tag="+tag)...)
+		}
+		c.mu.Unlock()
+	}
+}
+
+// Section sends one print section to every repeating print of menu: one "!re"
+// per record, each record a list of "key=value", or "!empty" for none.
+func (s *Server) Section(menu string, records ...[]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.section++
+	sec := ".section=" + strconv.Itoa(s.section)
+	for _, c := range s.conns {
+		c.mu.Lock()
+		for tag, m := range c.listens {
+			if m != "print:"+menu {
+				continue
+			}
+			if len(records) == 0 {
+				c.send("!empty", ".tag="+tag)
+			}
+			for _, rec := range records {
+				words := []string{"!re"}
+				for _, a := range rec {
+					words = append(words, "="+a)
+				}
+				c.send(append(words, sec, ".tag="+tag)...)
+			}
 		}
 		c.mu.Unlock()
 	}

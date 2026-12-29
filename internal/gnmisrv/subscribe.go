@@ -27,7 +27,9 @@ type subscription struct {
 	heartbeat time.Duration
 	hbNext    time.Time
 	last      map[string]model.Update
-	kick      chan struct{} // a pushed change is waiting (see listenChanges)
+	kick      chan struct{} // a pushed change is waiting (see push)
+	resources []string      // the menus the paths read
+	needLive  bool          // every below MinSampleInterval: needs live tables
 }
 
 // due reports whether the subscription must be sampled at now, and whether
@@ -73,8 +75,8 @@ func noEntry(err error) bool {
 // Subscribe supports ONCE, POLL and STREAM. A stream samples each path on its
 // sample_interval. ON_CHANGE samples every OnChangeInterval and sends the leaves that differ
 // from the last sample, and the paths that disappeared as deletes. Where the
-// device can push (RouterOS API "listen", see listenChanges), a change also
-// triggers a sample right away.
+// device can push (RouterOS API, see push), a change also triggers a sample
+// right away, and samples read live tables instead of REST.
 func (s *Server) Subscribe(stream pb.GNMI_SubscribeServer) error {
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
@@ -117,7 +119,11 @@ func (s *Server) Subscribe(stream pb.GNMI_SubscribeServer) error {
 					sc.every = defaultSampleInterval
 				}
 				if sc.every < s.MinSampleInterval {
-					return status.Errorf(codes.InvalidArgument, "sample_interval %s is below the minimum of %s", sc.every, s.MinSampleInterval)
+					// Below the REST minimum only with live tables (see push).
+					if s.fleet.APIPort == "" || sc.every < s.MinLiveSampleInterval {
+						return status.Errorf(codes.InvalidArgument, "sample_interval %s is below the minimum of %s", sc.every, s.MinSampleInterval)
+					}
+					sc.needLive = true
 				}
 			}
 		} else if sub.GetMode() == pb.SubscriptionMode_ON_CHANGE {
@@ -197,6 +203,18 @@ func (s *Server) Subscribe(stream pb.GNMI_SubscribeServer) error {
 		}
 
 	case pb.SubscriptionList_STREAM:
+		// The API streams start before the initial values, so no change is
+		// lost between those and the first push.
+		wake := make(chan struct{}, 1)
+		ros = s.push(ctx, ros, list.GetPrefix().GetTarget(), subs, wake)
+		for _, sc := range subs {
+			if !sc.needLive {
+				continue
+			}
+			if ld, ok := ros.(*liveDevice); !ok || !ld.usable(sc.resources) {
+				return status.Errorf(codes.InvalidArgument, "sample_interval %s is below the minimum of %s, and the RouterOS API cannot print every menu of %s for it", sc.every, s.MinSampleInterval, model.PathString(sc.paths[0]))
+			}
+		}
 		for _, sc := range subs {
 			if err := emit(sc, true, false, list.GetUpdatesOnly()); err != nil {
 				return err
@@ -214,8 +232,6 @@ func (s *Server) Subscribe(stream pb.GNMI_SubscribeServer) error {
 				}
 			}
 		}()
-		wake := make(chan struct{}, 1)
-		s.listenChanges(ctx, ros, list.GetPrefix().GetTarget(), subs, wake)
 		start := time.Now()
 		for _, sc := range subs {
 			sc.next = start.Add(sc.every)

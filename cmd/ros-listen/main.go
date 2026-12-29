@@ -3,6 +3,7 @@
 // menus push changes, and how often, before a path relies on them.
 //
 //	ros-listen -addr router.example.com:8729 -ca ca.crt -user <user> interface system/identity
+//	ros-listen -addr router.example.com:8729 -ca ca.crt -user <user> -raw "/interface/monitor-traffic =interface=ether1"
 //
 // The password is read from ROS_PASSWORD.
 package main
@@ -30,6 +31,7 @@ func main() {
 	user := flag.String("user", "", "RouterOS user")
 	ca := flag.String("ca", "", "PEM file with the CA of the device certificate (default: system pool)")
 	plain := flag.Bool("plain", false, "use the unencrypted api service (tcp/8728); for labs only")
+	raw := flag.Bool("raw", false, "each argument is a whole command, words separated by spaces, e.g. \"/interface/monitor-traffic =interface=ether1\"")
 	flag.Parse()
 	if *addr == "" || *user == "" || flag.NArg() == 0 {
 		fmt.Fprintln(os.Stderr, "usage: ros-listen -addr host:port -user name [-ca ca.crt] menu...")
@@ -71,7 +73,11 @@ func main() {
 		wg.Add(1)
 		go func(menu string) {
 			defer wg.Done()
-			err := api.Listen(ctx, menu, func(r rosapi.Reply) {
+			stream := func(fn func(rosapi.Reply)) error { return api.Listen(ctx, menu, fn) }
+			if *raw {
+				stream = func(fn func(rosapi.Reply)) error { return api.Stream(ctx, fn, strings.Fields(menu)...) }
+			}
+			err := stream(func(r rosapi.Reply) {
 				keys := make([]string, 0, len(r.Attrs))
 				for k := range r.Attrs {
 					keys = append(keys, k)

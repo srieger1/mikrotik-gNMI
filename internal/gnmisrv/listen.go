@@ -20,6 +20,10 @@ import (
 // menus (an address, its connected route, the interface) is one sample.
 const listenDebounce = 50 * time.Millisecond
 
+// liveReadyTimeout bounds how long a stream waits for its live tables before
+// the initial sample; a table that is not ready is read over REST.
+const liveReadyTimeout = 2 * time.Second
+
 // apiDevice is a device that can open an api-ssl session.
 type apiDevice interface {
 	API(ctx context.Context) (*rosapi.Conn, error)
@@ -32,72 +36,113 @@ func (d *cachedDevice) API(ctx context.Context) (*rosapi.Conn, error) {
 	return nil, routeros.ErrNoAPI
 }
 
-// listenChanges makes ON_CHANGE push-driven where RouterOS can push. It opens
-// one api-ssl session for the stream and runs "listen" on every menu the
-// ON_CHANGE subscriptions read. A change marks the subscriptions that read the
-// menu (sc.kick) and wakes the stream loop, which then samples them over REST
-// and sends what differs, as a poll would, only sooner.
+// kick marks the subscriptions as changed and wakes the stream loop.
+func kick(scs []*subscription, wake chan<- struct{}) {
+	for _, sc := range scs {
+		select {
+		case sc.kick <- struct{}{}:
+		default:
+		}
+	}
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+// push sets up what the RouterOS API can do for a stream, on one api-ssl
+// session opened as the caller, and returns the device the stream samples:
 //
-// Menus without listen (singletons such as system/identity) and values that
-// change without a record change (counters) are not pushed: those still come
-// from the OnChangeInterval polling, which keeps running for every ON_CHANGE
-// subscription. Any failure here only means the stream stays polled.
-func (s *Server) listenChanges(ctx context.Context, ros model.Device, target string, subs []*subscription, wake chan<- struct{}) {
+//   - SAMPLE: every menu the subscription reads gets a live table
+//     ("<menu>/print =interval="), so a sample reads no REST and an interval
+//     below MinSampleInterval is possible (down to MinLiveSampleInterval).
+//   - ON_CHANGE: every menu runs "<menu>/listen"; a change samples the
+//     subscriptions that read it right away. Menus without listen
+//     (singletons such as system/identity) get a live table at
+//     LiveOnChangeInterval instead, and a section that differs from the one
+//     before counts as a change.
+//
+// Values that change without a record change (counters) are not pushed by
+// listen: ON_CHANGE still polls every OnChangeInterval as the fallback for
+// those and for a lost session. If the API is off or unreachable, push
+// returns ros as it is and the stream works over REST as before.
+func (s *Server) push(ctx context.Context, ros model.Device, target string, subs []*subscription, wake chan<- struct{}) model.Device {
 	a, ok := ros.(apiDevice)
 	if !ok {
-		return
+		return ros
 	}
-	byMenu := map[string][]*subscription{}
+	onChange := map[string][]*subscription{}
+	sample := map[string]time.Duration{}
 	for _, sc := range subs {
-		if !sc.onChange {
-			continue
-		}
-		for _, r := range s.model.Resources(sc.paths, pb.GetRequest_ALL) {
-			byMenu[r] = append(byMenu[r], sc)
+		sc.resources = s.model.Resources(sc.paths, pb.GetRequest_ALL)
+		for _, r := range sc.resources {
+			if sc.onChange {
+				onChange[r] = append(onChange[r], sc)
+				continue
+			}
+			if sc.every <= 0 {
+				continue // ONCE and POLL
+			}
+			every := min(sc.every, s.LiveSampleInterval)
+			if cur, ok := sample[r]; !ok || every < cur {
+				sample[r] = every
+			}
 		}
 	}
-	if len(byMenu) == 0 {
-		return
+	if len(onChange) == 0 && len(sample) == 0 {
+		return ros
 	}
 	conn, err := a.API(ctx)
 	if err != nil {
 		if !errors.Is(err, routeros.ErrNoAPI) && ctx.Err() == nil {
-			log.Printf("listen %s: %v; on_change stays polled", target, err)
+			log.Printf("push %s: %v; the stream reads over REST", target, err)
 		}
-		return
+		return ros
 	}
 	context.AfterFunc(ctx, func() { conn.Close() })
-	menus := make([]string, 0, len(byMenu))
-	for m := range byMenu {
-		menus = append(menus, m)
+	ld := &liveDevice{Device: ros, conn: conn, target: target, tables: map[string]*liveTable{}}
+
+	for _, r := range sortedKeys(sample) {
+		ld.table(ctx, r, sample[r])
 	}
-	sort.Strings(menus)
-	log.Printf("listen %s: starting on %s", target, strings.Join(menus, " "))
-	for _, menu := range menus {
-		scs := byMenu[menu]
+	if len(sample) > 0 {
+		log.Printf("live %s: %s", target, strings.Join(sortedKeys(sample), " "))
+	}
+
+	if len(onChange) > 0 {
+		log.Printf("listen %s: starting on %s", target, strings.Join(sortedKeys(onChange), " "))
+	}
+	for _, menu := range sortedKeys(onChange) {
+		scs := onChange[menu]
 		go func() {
-			err := conn.Listen(ctx, menu, func(rosapi.Reply) {
-				for _, sc := range scs {
-					select {
-					case sc.kick <- struct{}{}:
-					default:
-					}
-				}
-				select {
-				case wake <- struct{}{}:
-				default:
-				}
-			})
+			err := conn.Listen(ctx, menu, func(rosapi.Reply) { kick(scs, wake) })
 			if err == nil || ctx.Err() != nil {
 				return
 			}
 			var re *rosapi.Error
-			if errors.As(err, &re) {
-				// No listen in this menu (singletons): it stays polled.
-				log.Printf("listen %s %s: not pushed (%s); polled every %s", target, menu, re.Message, s.OnChangeInterval)
+			if !errors.As(err, &re) {
+				log.Printf("listen %s %s: %v; polled every %s", target, menu, err, s.OnChangeInterval)
 				return
 			}
-			log.Printf("listen %s %s: %v; on_change stays polled", target, menu, err)
+			// No listen in this menu (singletons): print it every
+			// LiveOnChangeInterval and compare.
+			log.Printf("listen %s %s: not pushed (%s); printed every %s instead", target, menu, re.Message, s.LiveOnChangeInterval)
+			ld.table(ctx, menu, s.LiveOnChangeInterval).onCommit(func(changed bool) {
+				if changed {
+					kick(scs, wake)
+				}
+			})
 		}()
 	}
+	ld.wait(ctx, liveReadyTimeout)
+	return ld
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

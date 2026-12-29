@@ -180,7 +180,16 @@ func (a *Conn) Run(ctx context.Context, words ...string) ([]Reply, error) {
 // ".dead=yes". Listen returns nil when ctx ends, and the device's error when
 // it refuses the command (no such menu, or no listen in it).
 func (a *Conn) Listen(ctx context.Context, menu string, fn func(Reply)) error {
-	tag, ch, err := a.start("/" + strings.Trim(menu, "/") + "/listen")
+	return a.Stream(ctx, fn, "/"+strings.Trim(menu, "/")+"/listen")
+}
+
+// Stream runs a command that answers until it is cancelled, such as listen,
+// "print =interval=1" or "monitor-traffic", and calls fn for each "!re", and
+// for "!empty", which newer RouterOS sends for a print that found nothing.
+// It returns nil when ctx ends or the command finishes, and the device's
+// error when it refuses the command.
+func (a *Conn) Stream(ctx context.Context, fn func(Reply), words ...string) error {
+	tag, ch, err := a.start(words...)
 	if err != nil {
 		return err
 	}
@@ -205,7 +214,7 @@ func (a *Conn) Listen(ctx context.Context, menu string, fn func(Reply)) error {
 				return nil
 			}
 			switch r.Type {
-			case "!re":
+			case "!re", "!empty":
 				if !cancelled {
 					fn(r)
 				}
