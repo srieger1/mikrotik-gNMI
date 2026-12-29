@@ -44,11 +44,13 @@ var labelRE = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`
 
 // Fleet turns a target name into a verified REST client.
 type Fleet struct {
-	Domain string         // appended to the target: "switch1" + "example.com"
-	Port   string         // REST port, default "443"
-	Allow  []netip.Prefix // every address the name resolves to must be inside one of these
-	Roots  *x509.CertPool // extra trust anchors; nil means the system pool
-	Lookup func(ctx context.Context, host string) ([]netip.Addr, error)
+	Domain string // appended to the target: "switch1" + "example.com"
+	Port   string // REST port, default "443"
+	// APIPort is the api-ssl port, for "listen". Empty turns listen off.
+	APIPort string
+	Allow   []netip.Prefix // every address the name resolves to must be inside one of these
+	Roots   *x509.CertPool // extra trust anchors; nil means the system pool
+	Lookup  func(ctx context.Context, host string) ([]netip.Addr, error)
 
 	Metrics *metrics.Metrics // nil gets a private one
 

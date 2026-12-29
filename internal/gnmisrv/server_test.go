@@ -89,6 +89,7 @@ type env struct {
 	client pb.GNMIClient
 	dev    *device
 	server *Server
+	cert   tls.Certificate // the device certificate, for fake services beside REST
 }
 
 func start(t *testing.T, allow string) env {
@@ -179,7 +180,7 @@ func start(t *testing.T, allow string) env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	return env{pb.NewGNMIClient(conn), dev, srv}
+	return env{pb.NewGNMIClient(conn), dev, srv, cert}
 }
 
 func as(user, pass string) context.Context {

@@ -27,6 +27,7 @@ type subscription struct {
 	heartbeat time.Duration
 	hbNext    time.Time
 	last      map[string]model.Update
+	kick      chan struct{} // a pushed change is waiting (see listenChanges)
 }
 
 // due reports whether the subscription must be sampled at now, and whether
@@ -70,9 +71,10 @@ func noEntry(err error) bool {
 }
 
 // Subscribe supports ONCE, POLL and STREAM. A stream samples each path on its
-// sample_interval. RouterOS REST cannot push changes, so ON_CHANGE samples
-// every OnChangeInterval and sends the leaves that differ from the last
-// sample, and the paths that disappeared as deletes.
+// sample_interval. ON_CHANGE samples every OnChangeInterval and sends the leaves that differ
+// from the last sample, and the paths that disappeared as deletes. Where the
+// device can push (RouterOS API "listen", see listenChanges), a change also
+// triggers a sample right away.
 func (s *Server) Subscribe(stream pb.GNMI_SubscribeServer) error {
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
@@ -99,7 +101,7 @@ func (s *Server) Subscribe(stream pb.GNMI_SubscribeServer) error {
 	}
 	subs := make([]*subscription, 0, len(list.GetSubscription()))
 	for _, sub := range list.GetSubscription() {
-		sc := &subscription{paths: []*pb.Path{fullPath(list.GetPrefix(), sub.GetPath())}}
+		sc := &subscription{paths: []*pb.Path{fullPath(list.GetPrefix(), sub.GetPath())}, kick: make(chan struct{}, 1)}
 		if list.GetMode() == pb.SubscriptionList_STREAM {
 			sc.onChange = sub.GetMode() == pb.SubscriptionMode_ON_CHANGE
 			sc.track = sc.onChange || sub.GetSuppressRedundant()
@@ -212,6 +214,8 @@ func (s *Server) Subscribe(stream pb.GNMI_SubscribeServer) error {
 				}
 			}
 		}()
+		wake := make(chan struct{}, 1)
+		s.listenChanges(ctx, ros, list.GetPrefix().GetTarget(), subs, wake)
 		start := time.Now()
 		for _, sc := range subs {
 			sc.next = start.Add(sc.every)
@@ -232,6 +236,19 @@ func (s *Server) Subscribe(stream pb.GNMI_SubscribeServer) error {
 			case <-ctx.Done():
 				timer.Stop()
 				return nil
+			case <-wake:
+				timer.Stop()
+				soon := time.Now().Add(listenDebounce)
+				for _, sc := range subs {
+					select {
+					case <-sc.kick:
+						if sc.next.After(soon) {
+							sc.next = soon
+						}
+					default:
+					}
+				}
+				continue
 			case <-timer.C:
 			}
 			now := time.Now()

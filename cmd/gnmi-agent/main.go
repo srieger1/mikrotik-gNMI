@@ -73,6 +73,10 @@ func main() {
 
 	met := metrics.New()
 	fleet := &routeros.Fleet{Metrics: met, Domain: must("TARGET_DOMAIN"), Port: env("TARGET_PORT", "443"), Allow: allow}
+	// api-ssl for "listen", which makes ON_CHANGE push-driven. "off" keeps it polled.
+	if p := env("ROUTEROS_API_PORT", "8729"); p != "off" {
+		fleet.APIPort = p
+	}
 	if f := os.Getenv("ROUTEROS_CA_FILE"); f != "" {
 		pem, err := os.ReadFile(f)
 		if err != nil {
