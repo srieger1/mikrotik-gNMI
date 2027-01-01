@@ -58,9 +58,10 @@ func kick(scs []*subscription, wake chan<- struct{}) {
 //     below MinSampleInterval is possible (down to MinLiveSampleInterval).
 //   - ON_CHANGE: every menu runs "<menu>/listen"; a change samples the
 //     subscriptions that read it right away. Menus without listen
-//     (singletons such as system/identity) get a live table at
-//     LiveOnChangeInterval instead, and a section that differs from the one
-//     before counts as a change.
+//     (singletons such as system/identity) and menus whose listen sends
+//     nothing (silentListen) get a live table at LiveOnChangeInterval
+//     instead, and a section that differs from the one before counts as a
+//     change.
 //
 // Values that change without a record change (counters) are not pushed by
 // listen: ON_CHANGE still polls every OnChangeInterval as the fallback for
@@ -114,6 +115,20 @@ func (s *Server) push(ctx context.Context, ros model.Device, target string, subs
 	}
 	for _, menu := range sortedKeys(onChange) {
 		scs := onChange[menu]
+		// Print the menu every LiveOnChangeInterval and compare, for menus
+		// without a working listen.
+		printed := func(why string) {
+			log.Printf("listen %s %s: not pushed (%s); printed every %s instead", target, menu, why, s.LiveOnChangeInterval)
+			ld.table(ctx, menu, s.LiveOnChangeInterval).onCommit(func(changed bool) {
+				if changed {
+					kick(scs, wake)
+				}
+			})
+		}
+		if silentListen[menu] {
+			printed("listen sends no events here")
+			continue
+		}
 		go func() {
 			err := conn.Listen(ctx, menu, func(rosapi.Reply) { kick(scs, wake) })
 			if err == nil || ctx.Err() != nil {
@@ -124,18 +139,19 @@ func (s *Server) push(ctx context.Context, ros model.Device, target string, subs
 				log.Printf("listen %s %s: %v; polled every %s", target, menu, err, s.OnChangeInterval)
 				return
 			}
-			// No listen in this menu (singletons): print it every
-			// LiveOnChangeInterval and compare.
-			log.Printf("listen %s %s: not pushed (%s); printed every %s instead", target, menu, re.Message, s.LiveOnChangeInterval)
-			ld.table(ctx, menu, s.LiveOnChangeInterval).onCommit(func(changed bool) {
-				if changed {
-					kick(scs, wake)
-				}
-			})
+			printed(re.Message) // no listen in this menu (singletons)
 		}()
 	}
 	ld.wait(ctx, liveReadyTimeout)
 	return ld
+}
+
+// silentListen lists the menus where RouterOS accepts "listen" but sends
+// nothing, even when a record appears, changes or goes away (seen on 7.24:
+// a BGP session that goes down and comes back). They are printed instead.
+var silentListen = map[string]bool{
+	"routing/bgp/connection": true,
+	"routing/bgp/session":    true,
 }
 
 func sortedKeys[V any](m map[string]V) []string {

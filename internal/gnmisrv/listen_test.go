@@ -245,3 +245,29 @@ func TestLiveTableTakesEmptyAndMultiRowSections(t *testing.T) {
 		t.Fatal("a stopped table must not be read")
 	}
 }
+
+func TestSubscribeOnChangeSilentListenIsPrinted(t *testing.T) {
+	silentListen["system/identity"] = true
+	defer delete(silentListen, "system/identity")
+	e := start(t, "127.0.0.0/8")
+	e.server.OnChangeInterval = time.Hour
+	e.server.LiveOnChangeInterval = 10 * time.Millisecond
+	api := startAPI(t, e) // the fake device would accept listen here
+	ctx, cancel := context.WithCancel(as("alice", "pw"))
+	defer cancel()
+	ch := feed(subscribe(t, e, ctx, &pb.SubscriptionList{Prefix: host("switch1"), Mode: pb.SubscriptionList_STREAM, Encoding: pb.Encoding_PROTO,
+		Subscription: []*pb.Subscription{{Path: hostname(), Mode: pb.SubscriptionMode_ON_CHANGE}}}))
+	api.WaitListening(t, "print:system/identity", 1)
+	api.Section("system/identity", []string{"name=router-a"})
+	if u := next(t, ch).GetUpdate().GetUpdate(); len(u) != 1 || u[0].Val.GetStringVal() != "router-a" {
+		t.Fatalf("initial: %v", u)
+	}
+	next(t, ch) // sync
+	if n := api.Listening("system/identity"); n != 0 {
+		t.Fatalf("%d listens on a silent menu; want it printed only", n)
+	}
+	api.Section("system/identity", []string{"name=router-b"})
+	if u := next(t, ch).GetUpdate().GetUpdate(); len(u) != 1 || u[0].Val.GetStringVal() != "router-b" {
+		t.Fatalf("change: %v", u)
+	}
+}
